@@ -1,0 +1,40 @@
+services:
+  cyberlink:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cyberlink:latest
+    container_name: cyberlink
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      ALLOW_LAN_BRIDGE: "false"
+      # CORS_ORIGIN: "https://cyberlink.example.com"
+      # ICE_SERVERS: '[{"urls":"stun:stun.l.google.com:19302"}]'
+      # TURN_URLS: "turn:turn.example.com:3478,turns:turn.example.com:5349"
+      # TURN_SHARED_SECRET: "${TURN_SHARED_SECRET}"
+      # TURN_TTL_SECONDS: "3600"
+    # Optional: uncomment to pair CyberLink with a self-hosted coturn TURN relay.
+    # Supply your own TURN_SHARED_SECRET via .env or environment variables (never commit secrets).
+    # depends_on:
+    #   - coturn
+
+  # coturn:
+  #   image: coturn/coturn:4.6-alpine
+  #   container_name: cyberlink-coturn
+  #   restart: unless-stopped
+  #   network_mode: host
+  #   command:
+  #     - -n
+  #     - --log-file=stdout
+  #     - --use-auth-secret
+  #     - --static-auth-secret=${TURN_SHARED_SECRET}
+  #     - --realm=turn.example.com
+  #     - --listening-port=3478
+  #     - --tls-listening-port=5349
+  #     - --min-port=49152
+  #     - --max-port=49252
+  #     - --no-cli

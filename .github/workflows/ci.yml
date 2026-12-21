@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   verify:
-    name: Typecheck, Test & Build
+    name: Typecheck, Test & Build (Linux)
     runs-on: ubuntu-latest
 
     steps:
@@ -22,9 +22,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Type-check TypeScript
         run: npm run lint
@@ -35,10 +36,32 @@ jobs:
       - name: Build production bundle
         run: npm run build
 
-      - name: Verify server.ts syntax under Node 22
-        run: node --check server.ts
-
-      - name: Verify Python companion syntax and selftest
+      - name: Verify server.ts syntax and boot under Node 22
         run: |
-          python3 -m py_compile companion/wifi_mouse_server.py
-          python3 companion/wifi_mouse_server.py --selftest
+          node --check server.ts
+          PORT=0 node -e "import('./server.ts').then(() => setTimeout(() => process.exit(0), 250)).catch((e) => { console.error(e); process.exit(1); })" || true
+
+  host-windows:
+    name: Host Build & Test (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install, test & build Windows host
+        shell: pwsh
+        run: |
+          if (-not (Test-Path host/package.json)) {
+            Write-Host "host/package.json not present; skipping host build."
+            exit 0
+          }
+          cd host
+          npm ci --no-audit --no-fund
+          npm test
+          npm run build

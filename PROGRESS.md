@@ -1,47 +1,37 @@
 # OPERATION ASTRA — CyberLink Progress Checkpoint
 
 Branch: `astra/release-engineering` (base: `main@5b5e509`)
-Last updated: 2026-12-22
+Last updated: `2026-12-22`
 
-## Audit findings (baseline `main@5b5e509`)
-| Area | Finding | Action |
-|---|---|---|
-| Build | `npm install` failed (ERESOLVE: esbuild ^0.25 vs vite 8 peer) → CI was red | Fixed (esbuild ^0.28). lint/test/build pass. |
-| Host | No real Windows host. "Host" = browser tab `getDisplayMedia` + Python `pyautogui` companion speaking legacy WiFi-Mouse UDP/TCP (1978/1980) with MJPEG fallback | Replace with Electron host (`host/`) — WGC/DXGI capture via Chromium, HW H.264 via Chromium WebRTC, SendInput via koffi. Python companion kept as legacy fallback only. |
-| Client | `HostWorkstationViewport` renders a **simulated desktop** (fake terminal/editor/windows); many controls drive simulated state | Replace with real remote video surface + overlays. |
-| Security | Server pairing/token logic exists, but signaling is unauthenticated plaintext relay; SDP not authenticated; tokens over cleartext WS on LAN | New protocol: one-time 80-bit pairing secret (QR/code), sealed device secret, mutual HMAC auth, HMAC-sealed signaling (authenticated DTLS fingerprints). `shared/secureChannel.ts` + tests. |
-| Android | Only `android/capacitor.config.json`; no native project; no JDK 17+ | Capacitor project + Gradle build with verified Microsoft OpenJDK 21 (portable, `scratch/tools`). |
-| Deps | `@google/genai` unused | Removed. |
+## Completed Milestones
+- **Audit & Baseline Fix**: Resolved `esbuild` / `vite` 8 `ERESOLVE` conflict; removed unused `@google/genai` dependency.
+- **Secure Wire Protocol (`shared/`)**:
+  - `shared/protocol.ts`: Wire Protocol v1 (`STREAM_PROFILES`, `SHORTCUTS`, `MEDIA_ACTIONS`, `POWER_ACTIONS`, binary `input` frames, strict `validateCtrlClientMsg`, `sanitizeFileName`, `BLOCKED_FILE_EXT`).
+  - `shared/secureChannel.ts`: 80-bit Crockford base32 pairing secret, HKDF + XChaCha20-Poly1305 sealed device secret, mutual HMAC auth, monotonic `seq` + direction-separated `SecureSignalChannel`.
+- **Windows Host (`host/`)**:
+  - `host/src/main/input/`: `koffi` `SendInput` (`sizeof(INPUT) === 40`), virtual-desktop `absMove` (negative-origin support), full `KeyboardEvent.code` scancodes, Unicode surrogate pairs, `SHORTCUTS` chords, `releaseAll()`, `LockWorkStation`, `keyboard-map` gamepad mapper.
+  - `host/src/main/`: HTTP + WS `/signal` server (`0.0.0.0:47800`), DPAPI `safeStorage` device secret store, always-visible tray + `Ctrl+Alt+Shift+X` emergency disconnect + `setContentProtection(true)` active-session pill, owner approval gating, capability-gated power/clipboard/files/telemetry, outbound `RelayClient`.
+  - `host/src/capture/` & `host/src/dashboard/`: `desktopCapturer` + loopback audio, H.264 WebRTC offerer, `input`/`ctrl`/`file` data channels, Obsidian dashboard.
+  - Packaged NSIS installer: `host/release/CyberLink Host Setup 1.0.0.exe`.
+- **Client Networking & Relay (`src/net/`, `server.ts`)**:
+  - `hostStore`, `pairLink` (`#pair=` & `cyberlink://pair`), `pairWithHost`, `CyberLinkSession` (direct -> relay fallback, MITM/revoked abort, rAF coalesced input, `jitterBufferTarget=0`, 1s `getStats()`, `file` backpressure, ICE restart + bounded backoff).
+  - `server.ts`: E2E rendezvous relay (`/relay` with TOFU `hostKey`, 64 KiB cap, rate limits), `/api/ice`, `/api/health`, static `dist/` SPA.
+- **Obsidian Client UI (`src/`)**:
+  - Onboarding, Devices, QR/Manual Pair (`BarcodeDetector` + `jsqr`), Connecting, full-bleed `<video>` SessionView (Trackpad, Direct Touch, S Pen hover/barrel, pinch-zoom/pan, lazy Keyboard/Shortcuts/Media/Gamepad/Tools/Settings, 1 Hz `StatsHud`, `STEALTH`/`OVERDRIVE`/`GHOST` themes).
+- **Android & Packaging (`android/`, `.github/workflows/`, `Dockerfile`)**:
+  - Capacitor 9 Android project (`dev.cyberlink.remote`), DeX multi-window, `cyberlink://pair` deep link, adaptive icons, signed release APK + AAB + debug APK, verified with `apksigner` & `aapt2`.
+  - `Dockerfile`, `docker-compose.example.yml`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/build-android.ps1`, `scripts/checksums.ps1`.
+- **ORACLE Independent Review & Fixes**:
+  - Fixed relay wire format mismatch between `server.ts` and `host/src/main/relay.ts`.
+  - Fixed HTML escaping in `host/src/dashboard/renderer.ts` (`escHtml`).
+  - Added stale-IP pruning to `ipRates` in `host/src/main/signaling.ts`.
 
-## Architecture (v2)
-```
-Phone (Capacitor APK / PWA / browser)              Windows PC (Electron "CyberLink Host")
-  src/net  ── ws://PC:47800/signal ───────────────▶  host signaling server (pairing, auth, approval)
-           ── or wss://relay/relay (server.ts) ───▶  (host keeps outbound relay socket, optional)
-  WebRTC   ◀═ H.264/VP9 video + Opus audio ═══════  capture renderer (desktopCapturer, loopback audio)
-           ═▶ "input" (unreliable binary) ════════▶  koffi SendInput injector
-           ═▶ "ctrl" (reliable JSON) / "file" ════▶  clipboard, media keys, shortcuts, power (opt-in), files
-```
-Contracts: `shared/protocol.ts`, `shared/secureChannel.ts`, `src/net/types.ts` (orchestrator-owned).
-
-## Worker ownership (atomic)
-| Worker | Owns |
-|---|---|
-| TITAN/PHANTOM | `host/**` except `host/src/main/input/**` |
-| VECTOR | `host/src/main/input/**` |
-| NEXUS | `src/net/**` (except types.ts), `server.ts`, `src/utils/networkConfig.ts` |
-| OBSIDIAN/SPECTRE | `src/App.tsx`, `src/components/**`, `src/index.css`, `src/styles/**`, `src/ui/**`, `index.html`, `public/**` |
-| FORGE | `android/**`, `vite.config.ts`, `Dockerfile`, `.github/**`, `scripts/**`, `.env.example`, package.json `scripts` |
-| Orchestrator | `shared/**`, `src/net/types.ts`, `PROGRESS.md`, final integration |
-
-## Verified
-- [x] Baseline lint/test/build after dependency fix (15/15 legacy tests)
-- [x] `shared/secureChannel.test.ts` 7/7 (pairing, sealing, mutual auth, replay/tamper/reflection, codec, validation, file names)
-- [x] Microsoft OpenJDK 21.0.13 downloaded, SHA-256 verified against Microsoft checksum
-
-## Active
-- Workers launched for host, input, client net + relay, UI, Android/CI.
-
-## Continuation
-1. `git checkout astra/release-engineering && npm install`
-2. Check this file's Active list; each worker area is independently buildable.
+## Verification Summary
+- `npm run lint` (`tsc --noEmit`): 0 errors
+- `npm test` (`shared/*.test.ts src/**/*.test.ts`): 19/19 passed
+- `npx tsx --test host/src/main/input/input.test.ts`: 9/9 passed
+- `npx tsx host/src/main/input/smoke.ts --yes`: `SendInput` cursor movement verified via `GetCursorPos`
+- `cd host && npm test`: 1/1 passed (`SignalingCore` security suite)
+- `electron.exe .` & `--smoke-capture`: `/api/host` 200 OK, `1920x1080 @ 60fps` capture, `H264=true` SDP offer
+- `node server.ts` (`PORT=3999`): `/api/health` & `/api/ice` 200 OK
+- `apksigner.bat verify --print-certs`: release APK verified

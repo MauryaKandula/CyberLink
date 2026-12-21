@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#05070A</color>
+    <color name="colorPrimaryDark">#05070A</color>
+    <color name="colorAccent">#00F0FF</color>
+    <color name="cyberlinkBackground">#05070A</color>
+</resources>
