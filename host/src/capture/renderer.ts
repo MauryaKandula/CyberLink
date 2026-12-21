@@ -49,6 +49,7 @@ interface PeerSession {
   pendingIce: RTCIceCandidateInit[];
   remoteSet: boolean;
   statsTimer: number;
+  statsInFlight: boolean;
   lastBytesSent: number;
   lastStatsTs: number;
 }
@@ -260,8 +261,10 @@ api.onStartSession(async (payload) => {
       remoteSet: false,
       lastBytesSent: 0,
       lastStatsTs: Date.now(),
+      statsInFlight: false,
       statsTimer: window.setInterval(async () => {
-        if (pc.connectionState === 'closed') return;
+        if (pc.connectionState === 'closed' || ps.statsInFlight) return;
+        ps.statsInFlight = true;
         try {
           const report = await pc.getStats();
           let snap: StreamStatsSnapshot | null = null;
@@ -287,7 +290,9 @@ api.onStartSession(async (payload) => {
           if (snap) {
             api.sendStats(payload.sessionId, snap);
           }
-        } catch { /* ignore */ }
+        } catch { /* ignore */ } finally {
+          ps.statsInFlight = false;
+        }
       }, 2000),
     };
 
@@ -295,6 +300,7 @@ api.onStartSession(async (payload) => {
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
+    await applyProfileToSender(videoSender, videoTrack, payload.profile);
     if (offer.sdp) {
       const hasH264 = /H264/i.test(offer.sdp);
       api.log(`[capture] Created offer for ${payload.sessionId} (H264=${hasH264})`);

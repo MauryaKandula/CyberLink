@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { InputBackend, InputRecord } from './types.ts';
 
 export const EXPECTED_INPUT_SIZE_X64 = 40;
@@ -16,10 +17,12 @@ interface Win32Bindings {
 let cachedBindings: Win32Bindings | null | undefined;
 
 function loadKoffi(): typeof import('koffi') {
-  const req =
-    typeof require === 'function'
-      ? require
-      : createRequire(import.meta.url);
+  if (typeof require === 'function') {
+    return require('koffi');
+  }
+  const hostPkg = path.join(process.cwd(), 'host', 'package.json');
+  const basePkg = fs.existsSync(hostPkg) ? hostPkg : path.join(process.cwd(), 'package.json');
+  const req = createRequire(pathToFileURL(basePkg).href);
   return req('koffi');
 }
 

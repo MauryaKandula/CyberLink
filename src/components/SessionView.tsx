@@ -21,6 +21,7 @@ import {
 import {
   STREAM_PROFILES,
   type MonitorInfo,
+  type MouseButton,
   type Permission,
   type PowerAction,
   type ShortcutId,
@@ -72,6 +73,19 @@ interface TrackedPointer {
   startX: number;
   startY: number;
   startTime: number;
+  penButton?: 'left' | 'right';
+  mouseButton?: MouseButton;
+}
+
+function mapDomMouseButton(button: number): MouseButton | null {
+  switch (button) {
+    case 0: return 'left';
+    case 1: return 'middle';
+    case 2: return 'right';
+    case 3: return 'x1';
+    case 4: return 'x2';
+    default: return null;
+  }
 }
 
 export function SessionView({
@@ -126,6 +140,7 @@ export function SessionView({
   const edgeSwipeStartYRef = useRef<number | null>(null);
 
   // Pinch-zoom & pan transform state (CSS transform-origin: 0 0)
+  const isZoomedRef = useRef(false);
   const transformRef = useRef({ scale: 1, tx: 0, ty: 0 });
   const pinchStartRef = useRef<{ dist: number; midX: number; midY: number; scale: number; tx: number; ty: number } | null>(null);
 
@@ -149,7 +164,10 @@ export function SessionView({
       el.style.transform = `translate3d(${nextTx}px, ${nextTy}px, 0) scale(${clampedScale})`;
     }
     const zoomedNow = clampedScale > 1.02;
-    if (zoomedNow !== isZoomed) setIsZoomed(zoomedNow);
+    if (zoomedNow !== isZoomedRef.current) {
+      isZoomedRef.current = zoomedNow;
+      setIsZoomed(zoomedNow);
+    }
   };
 
   const resetZoom = () => {
@@ -314,11 +332,11 @@ export function SessionView({
 
     // S Pen / Stylus: direct-touch + barrel button
     if (e.pointerType === 'pen') {
+      const penButton: 'left' | 'right' = (e.buttons & 2) !== 0 ? 'right' : 'left';
       const pt = mapPoint(e.clientX, e.clientY);
       if (pt) {
         session.absMove(pt.nx, pt.ny);
-        const btn = (e.buttons & 2) !== 0 ? 'right' : 'left';
-        session.button(btn, true);
+        session.button(penButton, true);
       }
       pointersRef.current.set(e.pointerId, {
         id: e.pointerId,
@@ -328,6 +346,26 @@ export function SessionView({
         startX: e.clientX,
         startY: e.clientY,
         startTime: now,
+        penButton,
+      });
+      return;
+    }
+
+    // Physical mouse (Desktop / Samsung DeX): direct absolute move + button
+    if (e.pointerType === 'mouse') {
+      const mouseButton = mapDomMouseButton(e.button);
+      const pt = mapPoint(e.clientX, e.clientY);
+      if (pt) session.absMove(pt.nx, pt.ny);
+      if (mouseButton) session.button(mouseButton, true);
+      pointersRef.current.set(e.pointerId, {
+        id: e.pointerId,
+        type: 'mouse',
+        x: e.clientX,
+        y: e.clientY,
+        startX: e.clientX,
+        startY: e.clientY,
+        startTime: now,
+        mouseButton: mouseButton ?? undefined,
       });
       return;
     }
@@ -404,8 +442,8 @@ export function SessionView({
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const tracked = pointersRef.current.get(e.pointerId);
 
-    // S Pen hover (no buttons pressed) or drag
-    if (e.pointerType === 'pen') {
+    // S Pen hover (no buttons pressed) or drag, and physical mouse hover/drag
+    if (e.pointerType === 'pen' || e.pointerType === 'mouse') {
       const coalesced = e.nativeEvent.getCoalescedEvents?.();
       const last = coalesced && coalesced.length > 0 ? coalesced[coalesced.length - 1] : e.nativeEvent;
       const pt = mapPoint(last.clientX, last.clientY);
@@ -506,8 +544,13 @@ export function SessionView({
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     const tracked = pointersRef.current.get(e.pointerId);
     if (e.pointerType === 'pen') {
-      const btn = (e.buttons & 2) !== 0 ? 'right' : 'left';
-      session.button(btn, false);
+      session.button(tracked?.penButton ?? 'left', false);
+      pointersRef.current.delete(e.pointerId);
+      return;
+    }
+    if (e.pointerType === 'mouse') {
+      const btn = tracked?.mouseButton ?? mapDomMouseButton(e.button);
+      if (btn) session.button(btn, false);
       pointersRef.current.delete(e.pointerId);
       return;
     }
@@ -544,6 +587,35 @@ export function SessionView({
     }
   };
 
+  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    const tracked = pointersRef.current.get(e.pointerId);
+    if (tracked?.type === 'pen') {
+      session.button(tracked.penButton ?? 'left', false);
+    } else if (tracked?.type === 'mouse' && tracked.mouseButton) {
+      session.button(tracked.mouseButton, false);
+    }
+    pointersRef.current.delete(e.pointerId);
+    clearTimers();
+    if (dragActiveRef.current) {
+      session.button('left', false);
+      dragActiveRef.current = false;
+    }
+    if (pointersRef.current.size === 0) {
+      maxFingersRef.current = 0;
+      pinchStartRef.current = null;
+      edgeSwipeStartYRef.current = null;
+    }
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (overlayRef.current !== null) return;
+    const dx = Math.round(-e.deltaX);
+    const dy = Math.round(-e.deltaY);
+    if (dx !== 0 || dy !== 0) {
+      session.wheel(dx, dy);
+    }
+  };
+
   const canInput = perms.includes('input');
   const canView = perms.includes('view');
 
@@ -554,7 +626,9 @@ export function SessionView({
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
+      onPointerCancel={handlePointerCancel}
+      onWheel={handleWheel}
+      onContextMenu={(e) => e.preventDefault()}
       style={{ touchAction: 'none' }}
       className="fixed inset-0 bg-[#05070A] overflow-hidden select-none outline-none"
     >
