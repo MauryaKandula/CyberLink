@@ -1,44 +1,47 @@
-# OPERATION ASTRA — CYBERLINK Progress Checkpoint
+# OPERATION ASTRA — CyberLink Progress Checkpoint
 
-Repository: `https://github.com/MauryaKandula/CyberLink`  
-Last updated: `2026-12-21`
+Branch: `astra/release-engineering` (base: `main@5b5e509`)
+Last updated: 2026-12-22
 
-## Completed Milestones
-- **AUDIT & SECURE CORE (`SENTINEL`)**
-  - Server-side pairing code generation (6-digit ephemeral TTL), owner approval/revocation, scoped permissions (`input`, `screen`, `clipboard`, `files`, `power`), session expiration, rate limiting (sliding-window HTTP + WS), bounded room/socket pools, `ALLOW_LAN_BRIDGE` safe separation, and strict IPv4/data-URL validation.
-  - Ephemeral session bearer tokens kept strictly in memory (never written to `localStorage`).
-- **REAL CONNECTIVITY & WEBRTC (`NEXUS` / `PHANTOM`)**
-  - WebSocket signaling relay (`rtc:offer`, `rtc:answer`, `rtc:ice-candidate`) + real `CyberLinkWebRtcClient` with unreliable `input` DataChannel, reliable `control` DataChannel, ICE restart, adaptive bitrate profiles (`Auto`, `720p30`, `1080p60`, `1080p120`), and live `getStats()` readout.
-  - Real WS `ping`/`pong` RTT measurement and automatic transport selector (`WebRTC P2P`, `LAN Bridge`, `WS Relay`, `Local Mode`).
-  - Real `/api/system/telemetry` reporting live Node.js host OS CPU, memory, load average, and uptime (no fabricated GPU/temperature metrics).
-  - Real authorized room clipboard sync and bounded file transfer (up to 2 MB per file).
-- **INPUT & MOBILE UX (`VECTOR` / `SPECTRE`)**
-  - Physical controller support via browser Gamepad API (`navigator.getGamepads()`) alongside virtual D-Pad, triggers, action diamond, and gyro steering.
-  - Live `BarcodeDetector` camera scanning with unmount cleanup.
-  - Mobile safe-area support (`env(safe-area-inset-*)`), portrait/landscape layout resilience, installable PWA shell.
-- **PROJECT OBSIDIAN DESIGN (`OBSIDIAN` / `PULSE`)**
-  - Three true visual modes via CSS custom properties: `STEALTH`, `OVERDRIVE`, and `GHOST` (zero blur/scanline overhead for battery & high-Hz streaming).
-  - Customizable Command Deck (Stream Deck-style macro grid persisted in `localStorage`).
-- **WINDOWS COMPANION & PACKAGING (`TITAN` / `FORGE`)**
-  - Upgraded `companion/wifi_mouse_server.py` with UDP 1980 & TCP 1978 & HTTP 1979 token auth, `/api/health`, `POST /api/touch/action`, runtime `POST /api/monitor/select`, `--scale`/`--quality`/`--allowed-origin`/`--selftest`, optional `psutil` telemetry, `nvidia-smi` GPU capability probe, and safe-mode power controls (`--allow-power`).
-  - Upgraded `companion/install_windows.ps1` with Private-profile firewall rule switch, monitor/scale/quality flags, and one-click `start_cyberlink_companion.bat` generator.
-  - Added `android/capacitor.config.json`, updated `android/README.md` (PWA WebAPK + Capacitor APK + Bubblewrap TWA), and `docs/ARCHITECTURE.md`.
-- **ZERO-PROMPT NETWORKING, QR WIZARD & TURN (`NEXUS` / `SENTINEL`)**
-  - Enforced secure zero-config defaults: `REQUIRE_PAIRING_AUTH=true`, `ALLOW_LAN_BRIDGE=false`, optional `CORS_ORIGIN` (same-origin default, wildcard rejected), optional `ICE_SERVERS` (Google public STUN fallback), `TURN_TTL_SECONDS=3600`, and remaining TURN vars optional/unset.
-  - Removed optional secret declarations (`CORS_ORIGIN`, `ICE_SERVERS`, `TURN_*`, unused `GEMINI_API_KEY`) from `.env.example` so the platform stops prompting for optional secrets while server-side production overrides remain supported when explicitly supplied.
-  - Closed WebSocket `cursor:move` UDP forwarding auth gap and removed simulated LAN discovery hosts when `ALLOW_LAN_BRIDGE=false`.
-  - Added `GET /api/diagnostics` and `evaluateConnectionModes()` for 3 explicit connection modes (`Secure Local Network`, `Direct Internet P2P`, `Authenticated TURN Relay`) with graceful degradation when TURN is unset.
-  - Upgraded `PairDeviceModal` into a 3-tab wizard (**Pair & QR** with real scannable URL-fragment QR codes via `qrcode`, **Diagnostics**, and **Win & Android** with copyable PowerShell/Capacitor setup commands).
+## Audit findings (baseline `main@5b5e509`)
+| Area | Finding | Action |
+|---|---|---|
+| Build | `npm install` failed (ERESOLVE: esbuild ^0.25 vs vite 8 peer) → CI was red | Fixed (esbuild ^0.28). lint/test/build pass. |
+| Host | No real Windows host. "Host" = browser tab `getDisplayMedia` + Python `pyautogui` companion speaking legacy WiFi-Mouse UDP/TCP (1978/1980) with MJPEG fallback | Replace with Electron host (`host/`) — WGC/DXGI capture via Chromium, HW H.264 via Chromium WebRTC, SendInput via koffi. Python companion kept as legacy fallback only. |
+| Client | `HostWorkstationViewport` renders a **simulated desktop** (fake terminal/editor/windows); many controls drive simulated state | Replace with real remote video surface + overlays. |
+| Security | Server pairing/token logic exists, but signaling is unauthenticated plaintext relay; SDP not authenticated; tokens over cleartext WS on LAN | New protocol: one-time 80-bit pairing secret (QR/code), sealed device secret, mutual HMAC auth, HMAC-sealed signaling (authenticated DTLS fingerprints). `shared/secureChannel.ts` + tests. |
+| Android | Only `android/capacitor.config.json`; no native project; no JDK 17+ | Capacitor project + Gradle build with verified Microsoft OpenJDK 21 (portable, `scratch/tools`). |
+| Deps | `@google/genai` unused | Removed. |
 
-## Requires External Hardware / Tooling (Documented, Not Faked)
-- Native Windows desktop DXGI/NVENC H.264 1080p60/120 hardware encoder and native input driver (requires Windows PC + NVIDIA RTX GPU).
-- Native Android APK / Gradle compilation (requires Android Studio / SDK; WebAPK/PWA is live today, and `android/capacitor.config.json` + `android/README.md` provide the Capacitor/TWA build path).
-- External coturn TURN relay infrastructure for strict symmetric NAT internet traversal (`TURN_URLS` + `TURN_SHARED_SECRET` or `ICE_SERVERS` supported).
+## Architecture (v2)
+```
+Phone (Capacitor APK / PWA / browser)              Windows PC (Electron "CyberLink Host")
+  src/net  ── ws://PC:47800/signal ───────────────▶  host signaling server (pairing, auth, approval)
+           ── or wss://relay/relay (server.ts) ───▶  (host keeps outbound relay socket, optional)
+  WebRTC   ◀═ H.264/VP9 video + Opus audio ═══════  capture renderer (desktopCapturer, loopback audio)
+           ═▶ "input" (unreliable binary) ════════▶  koffi SendInput injector
+           ═▶ "ctrl" (reliable JSON) / "file" ════▶  clipboard, media keys, shortcuts, power (opt-in), files
+```
+Contracts: `shared/protocol.ts`, `shared/secureChannel.ts`, `src/net/types.ts` (orchestrator-owned).
 
-## Verification Status & Release Gate (v1.0.0)
-- **Fixed in Final Release Pass**:
-  - `Dockerfile`: copied `src/utils/networkConfig.ts` into runner stage (fixed critical production boot crash) and set explicit `ENV ALLOW_LAN_BRIDGE=false` / `ENV REQUIRE_PAIRING_AUTH=true`.
-  - `.github/workflows/ci.yml`: added `python3 companion/wifi_mouse_server.py --selftest`.
-  - `src/App.tsx`: fixed async WebRTC host broadcast startup (awaits `getDisplayMedia`, loads `/api/ice-servers`, unified all 3 mirror triggers), fixed per-device revocation clearing `sessionToken`, wired `power` macros in Custom Command Deck, and upgraded WS reconnect to bounded exponential backoff + browser `online` listener.
-  - Added `QUICKSTART.md` and `RELEASE_NOTES.md`.
-- **Verdict**: `CONDITIONAL` (all web/server/security/test/build checks passing; external Windows DXGI/NVENC GPU testing, native Android APK compilation, and optional coturn TURN relay testing require external hardware/toolchains).
+## Worker ownership (atomic)
+| Worker | Owns |
+|---|---|
+| TITAN/PHANTOM | `host/**` except `host/src/main/input/**` |
+| VECTOR | `host/src/main/input/**` |
+| NEXUS | `src/net/**` (except types.ts), `server.ts`, `src/utils/networkConfig.ts` |
+| OBSIDIAN/SPECTRE | `src/App.tsx`, `src/components/**`, `src/index.css`, `src/styles/**`, `src/ui/**`, `index.html`, `public/**` |
+| FORGE | `android/**`, `vite.config.ts`, `Dockerfile`, `.github/**`, `scripts/**`, `.env.example`, package.json `scripts` |
+| Orchestrator | `shared/**`, `src/net/types.ts`, `PROGRESS.md`, final integration |
+
+## Verified
+- [x] Baseline lint/test/build after dependency fix (15/15 legacy tests)
+- [x] `shared/secureChannel.test.ts` 7/7 (pairing, sealing, mutual auth, replay/tamper/reflection, codec, validation, file names)
+- [x] Microsoft OpenJDK 21.0.13 downloaded, SHA-256 verified against Microsoft checksum
+
+## Active
+- Workers launched for host, input, client net + relay, UI, Android/CI.
+
+## Continuation
+1. `git checkout astra/release-engineering && npm install`
+2. Check this file's Active list; each worker area is independently buildable.
