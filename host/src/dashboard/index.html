@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CyberLink Host</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-dot" id="statusDot"></div>
+        <div>
+          <div class="brand-name">CYBERLINK HOST</div>
+          <div class="brand-sub" id="hostStatusLabel">Idle</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="status">Status</button>
+        <button class="nav-btn" data-tab="pair">Pair Device</button>
+        <button class="nav-btn" data-tab="devices">Devices <span class="badge" id="devicesCount">0</span></button>
+        <button class="nav-btn" data-tab="settings">Settings</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="btn btn-danger full" id="emergencyBtn" title="Shortcut: Ctrl+Alt+Shift+X">
+          Disconnect All
+        </button>
+        <div class="shortcut-hint">Emergency: <span class="mono">Ctrl+Alt+Shift+X</span></div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <!-- STATUS TAB -->
+      <section class="tab-panel active" id="tab-status">
+        <header class="page-header">
+          <h1>Host Status</h1>
+          <p class="muted">Authorized personal remote access server</p>
+        </header>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">Host Identity</div>
+            <div class="kv-list">
+              <div class="kv"><span>Host Name</span><strong id="hostNameVal">—</strong></div>
+              <div class="kv"><span>Host ID</span><strong class="mono" id="hostIdVal">—</strong></div>
+              <div class="kv"><span>Relay</span><strong id="relayStatusVal">Disabled</strong></div>
+              <div class="kv"><span>Input Driver</span><strong id="inputStatusVal">—</strong></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">LAN Endpoints</div>
+            <div id="lanList" class="lan-list"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title-row">
+            <div class="card-title">Active Sessions (<span id="activeCount">0</span>)</div>
+          </div>
+          <div id="sessionsList" class="sessions-list"></div>
+        </div>
+      </section>
+
+      <!-- PAIR TAB -->
+      <section class="tab-panel" id="tab-pair">
+        <header class="page-header">
+          <h1>Pair New Device</h1>
+          <p class="muted">Scan the QR code with your phone camera or enter the one-time code in CyberLink.</p>
+        </header>
+
+        <div class="card pair-card">
+          <div class="pair-qr-wrap">
+            <img id="pairQrImg" alt="Pairing QR Code" class="qr-img hidden" />
+            <div id="pairQrEmpty" class="qr-empty">No active pairing code</div>
+          </div>
+
+          <div class="pair-info">
+            <div class="field-label">One-time pairing code (80-bit)</div>
+            <div class="pair-code mono" id="pairCodeText">---- ---- ---- ----</div>
+            <div class="pair-meta">
+              <span id="pairCountdown" class="mono muted">Expires in 05:00</span>
+            </div>
+
+            <div class="field" style="margin-top: 14px;">
+              <label for="pairIpSelect">LAN Address for QR</label>
+              <select id="pairIpSelect"></select>
+            </div>
+
+            <div class="btn-row" style="margin-top: 16px;">
+              <button class="btn btn-primary" id="regenPairBtn">Generate New Code</button>
+              <button class="btn btn-ghost" id="clearPairBtn">Cancel Code</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- DEVICES TAB -->
+      <section class="tab-panel" id="tab-devices">
+        <header class="page-header">
+          <h1>Paired Devices</h1>
+          <p class="muted">Manage permissions, unattended access, and device revocation.</p>
+        </header>
+        <div id="devicesList" class="devices-list"></div>
+      </section>
+
+      <!-- SETTINGS TAB -->
+      <section class="tab-panel" id="tab-settings">
+        <header class="page-header">
+          <h1>Settings</h1>
+          <p class="muted">Network, security, power controls, and capture preferences.</p>
+        </header>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">Network &amp; Startup</div>
+            <div class="field">
+              <label for="setPort">Signaling Port (TCP)</label>
+              <input id="setPort" type="number" min="1024" max="65535" />
+            </div>
+            <div class="field">
+              <label for="setRelayUrl">Rendezvous Relay URL (optional)</label>
+              <input id="setRelayUrl" type="text" placeholder="wss://relay.example.com/relay" />
+            </div>
+            <div class="field">
+              <label for="setProfile">Default Stream Profile</label>
+              <select id="setProfile">
+                <option value="ghost">GHOST (720p60, 4 Mbps)</option>
+                <option value="balanced">BALANCED (1080p60, 15 Mbps)</option>
+                <option value="overdrive">OVERDRIVE (1440p120, 40 Mbps)</option>
+                <option value="saver">MOBILE DATA (540p30, 1.2 Mbps)</option>
+              </select>
+            </div>
+            <label class="toggle-row">
+              <span>Launch CyberLink Host at Windows login</span>
+              <input type="checkbox" id="setLaunchAtLogin" />
+            </label>
+            <div class="btn-row" style="margin-top: 14px;">
+              <button class="btn btn-primary" id="saveNetBtn">Save Network Settings</button>
+              <button class="btn btn-ghost" id="firewallBtn">Add Private Firewall Rule</button>
+            </div>
+            <p class="hint" id="firewallMsg"></p>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Security &amp; Files</div>
+            <label class="toggle-row">
+              <span>Allow unattended access (master switch)</span>
+              <input type="checkbox" id="setUnattended" />
+            </label>
+            <p class="warn-text">
+              Warning: When enabled, devices marked "Unattended" can connect without an owner approval prompt.
+            </p>
+
+            <label class="toggle-row" style="margin-top: 12px;">
+              <span>Allow inbound file transfers</span>
+              <input type="checkbox" id="setAllowFiles" />
+            </label>
+            <div class="field" style="margin-top: 8px;">
+              <label>Download Directory</label>
+              <div class="dir-row">
+                <input id="setDownloadDir" type="text" readonly />
+                <button class="btn btn-ghost" id="pickDirBtn">Browse</button>
+              </div>
+            </div>
+
+            <div class="card-title" style="margin-top: 18px;">Power Actions (Opt-in)</div>
+            <p class="warn-text">Only enable actions you trust paired devices with the "power" permission to trigger.</p>
+            <div class="power-grid">
+              <label class="toggle-row"><span>Lock PC</span><input type="checkbox" id="powLock" /></label>
+              <label class="toggle-row"><span>Sleep</span><input type="checkbox" id="powSleep" /></label>
+              <label class="toggle-row"><span>Restart (30s)</span><input type="checkbox" id="powRestart" /></label>
+              <label class="toggle-row"><span>Shutdown (30s)</span><input type="checkbox" id="powShutdown" /></label>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top: 16px;">
+          <div class="card-title">Input Diagnostics</div>
+          <div class="btn-row">
+            <button class="btn btn-ghost" id="testInputBtn">Run Input Injector Check</button>
+            <span id="testInputResult" class="mono muted"></span>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- OWNER APPROVAL MODAL -->
+  <div class="modal-backdrop hidden" id="approvalModal">
+    <div class="modal">
+      <div class="modal-tag" id="approvalKind">INCOMING CONNECTION</div>
+      <h2 id="approvalTitle">Approve Connection?</h2>
+      <div class="kv-list" style="margin: 14px 0;">
+        <div class="kv"><span>Device</span><strong id="approvalDevice">—</strong></div>
+        <div class="kv"><span>Platform</span><strong id="approvalPlatform">—</strong></div>
+        <div class="kv"><span>Fingerprint</span><strong class="mono" id="approvalFingerprint">—</strong></div>
+        <div class="kv"><span>Timeout</span><strong class="mono" id="approvalCountdown">60s</strong></div>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-primary" id="approveBtn">Allow</button>
+        <button class="btn btn-danger" id="denyBtn">Deny</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>

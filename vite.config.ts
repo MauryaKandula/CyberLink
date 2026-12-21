@@ -14,13 +14,15 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'CYBERDECK 2077 — WiFi Mouse & Remote PC',
-          short_name: 'CyberDeck',
-          description: 'Cyberpunk Wi-Fi IP wireless mouse, keyboard, gamepad, media deck, and remote screen controller.',
-          theme_color: '#05080F',
-          background_color: '#05080F',
-          display: 'standalone',
-          orientation: 'portrait',
+          name: 'CyberLink — Remote Desktop',
+          short_name: 'CyberLink',
+          description: 'Ultra-low-latency WebRTC remote desktop, wireless mouse, keyboard, gamepad, and media deck.',
+          theme_color: '#05070A',
+          background_color: '#05070A',
+          display: 'fullscreen',
+          display_override: ['fullscreen', 'standalone'],
+          orientation: 'any',
+          categories: ['utilities', 'productivity'],
           start_url: '/',
           scope: '/',
           icons: [
@@ -46,16 +48,32 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/ws/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/signal/, /^\/relay/, /^\/ws/],
         },
         devOptions: {
           enabled: false,
         },
       }),
     ],
+    build: {
+      target: 'es2022',
+      sourcemap: false,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/')) {
+              return 'vendor-react';
+            }
+            if (id.includes('node_modules/motion/') || id.includes('node_modules/framer-motion/')) {
+              return 'vendor-motion';
+            }
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

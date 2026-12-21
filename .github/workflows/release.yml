@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-web:
+    name: Web Dist Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build web dist
+        run: npm run build
+
+      - name: Package web dist zip
+        run: |
+          mkdir -p release
+          cd dist
+          zip -r ../release/cyberlink-web-${{ github.ref_name }}.zip .
+
+      - name: Upload web artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-web
+          path: release/cyberlink-web-*.zip
+
+  build-windows-host:
+    name: Windows Host Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          mkdir -p release
+          if (-not (Test-Path host/package.json)) {
+            Write-Host "host/package.json not present; skipping Windows host installer."
+            exit 0
+          }
+          cd host
+          npm ci --no-audit --no-fund
+          npm run dist
+          Get-ChildItem -Path release -File -ErrorAction SilentlyContinue | Copy-Item -Destination ../release/
+          Get-ChildItem -Path dist -Filter "*.exe" -File -ErrorAction SilentlyContinue | Copy-Item -Destination ../release/
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release/*
+          if-no-files-found: ignore
+
+  build-android:
+    name: Android APK & AAB
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies & sync Capacitor
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npx cap sync android
+
+      - name: Build Android APK / AAB
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p release
+          cd android
+          chmod +x gradlew
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > /tmp/cyberlink-release.jks
+            export ANDROID_KEYSTORE_PATH="/tmp/cyberlink-release.jks"
+            ./gradlew assembleRelease bundleRelease
+            cp app/build/outputs/apk/release/app-release.apk ../release/cyberlink-${{ github.ref_name }}-release.apk
+            cp app/build/outputs/bundle/release/app-release.aab ../release/cyberlink-${{ github.ref_name }}-release.aab
+          else
+            echo "Signing secrets not configured; building unsigned release + debug APK."
+            ./gradlew assembleDebug assembleRelease
+            cp app/build/outputs/apk/debug/app-debug.apk ../release/cyberlink-${{ github.ref_name }}-debug.apk
+            if [ -f app/build/outputs/apk/release/app-release-unsigned.apk ]; then
+              cp app/build/outputs/apk/release/app-release-unsigned.apk ../release/cyberlink-${{ github.ref_name }}-release-unsigned.apk
+            fi
+          fi
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release/*
+
+  draft-release:
+    name: Create Draft GitHub Release
+    needs: [build-web, build-windows-host, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Create Draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          prerelease: false
+          generate_release_notes: true
+          files: release-artifacts/*

@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>CyberLink Active Session</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      background: transparent;
+      overflow: hidden;
+      font-family: 'Segoe UI Variable', 'Segoe UI', Inter, sans-serif;
+      user-select: none;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      height: 36px;
+      padding: 0 10px 0 14px;
+      background: rgba(17, 21, 27, 0.94);
+      border: 1px solid rgba(0, 229, 255, 0.35);
+      border-radius: 999px;
+      color: #F1F5F9;
+      font-size: 12.5px;
+      font-weight: 500;
+      -webkit-app-region: drag;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #00E5FF;
+      box-shadow: 0 0 8px #00E5FF;
+      flex-shrink: 0;
+    }
+    .label {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 240px;
+    }
+    .btn {
+      -webkit-app-region: no-drag;
+      background: rgba(255, 42, 77, 0.16);
+      color: #FF2A4D;
+      border: 1px solid rgba(255, 42, 77, 0.45);
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:hover {
+      background: #FF2A4D;
+      color: #FFFFFF;
+    }
+  </style>
+</head>
+<body>
+  <div class="pill">
+    <span class="dot"></span>
+    <span class="label" id="label">CyberLink session active</span>
+    <button class="btn" id="disconnectBtn">Disconnect</button>
+  </div>
+  <script src="renderer.js"></script>
+</body>
+</html>

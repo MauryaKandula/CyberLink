@@ -13,3 +13,17 @@ __pycache__/
 !.env.example
 /cyberdeck-*.png
 
+# Android build outputs & signing secrets
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/keystore.properties
+*.jks
+*.keystore
+keystore.properties
+
+# Electron host & release artifacts
+host/release/
+host/dist/
+release/

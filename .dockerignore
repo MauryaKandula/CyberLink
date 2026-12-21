@@ -2,6 +2,9 @@ node_modules
 dist
 dev-dist
 coverage
+android
+host
+release
 .git
 .github
 .aistudio
@@ -11,4 +14,7 @@ coverage
 __pycache__
 *.pyc
 *.log
+*.jks
+*.keystore
+keystore.properties
 /cyberdeck-*.png

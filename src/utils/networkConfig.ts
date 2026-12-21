@@ -51,6 +51,9 @@ export function isOriginAllowed(
 ): boolean {
   if (!originHeader || !originHeader.trim()) return true;
   const normalizedOrigin = originHeader.trim().replace(/\/+$/, '');
+  if (normalizedOrigin === 'capacitor://localhost' || normalizedOrigin === 'https://localhost') {
+    return true;
+  }
   if (allowedOrigins.includes(normalizedOrigin)) return true;
 
   if (hostHeader) {

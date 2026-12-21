@@ -1,0 +1,717 @@
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { WebSocketServer, type WebSocket } from 'ws';
+import {
+  DEFAULT_PERMISSIONS,
+  LIMITS,
+  PROTOCOL_VERSION,
+  SIGNAL_PATH,
+  isB64,
+  isId,
+  type ClientSignal,
+  type HostSignal,
+  type Permission,
+  type SignalBody,
+} from '../../../shared/protocol';
+import {
+  SecureSignalChannel,
+  deriveSessionKey,
+  formatPairCode,
+  hostAuthProof,
+  newNonce,
+  newPairSecret,
+  randomBytes,
+  sealDeviceSecret,
+  shortFingerprint,
+  verifyClientAuthProof,
+  verifyPairRequest,
+} from '../../../shared/secureChannel';
+import type { IHostStore } from './store';
+import type { ApprovalRequest, PairStateSnapshot, PublicDevice } from './types';
+
+export const PAIR_TTL_MS = 5 * 60 * 1000;
+export const PAIR_MAX_BAD_ATTEMPTS = 5;
+export const APPROVAL_TIMEOUT_MS = 60 * 1000;
+export const MAX_CONCURRENT_SESSIONS = 4;
+
+export interface OwnerApprover {
+  requestApproval(req: ApprovalRequest): Promise<boolean>;
+}
+
+export interface VirtualSocket {
+  readonly transport: 'direct' | 'relay';
+  readonly remoteAddr: string;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  onMessage(cb: (raw: string) => void): void;
+  onClose(cb: () => void): void;
+}
+
+export interface SignalingSession {
+  sessionId: string;
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  perms: Permission[];
+  transport: 'direct' | 'relay';
+  remoteAddr: string;
+  startedAt: number;
+  sendBody(body: SignalBody): void;
+  end(reason: string): void;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+  '.webmanifest': 'application/manifest+json',
+};
+
+export function isOriginAllowed(originHeader: string | undefined, hostHeader: string | undefined): boolean {
+  if (!originHeader) return true; // native clients may omit Origin
+  let parsed: URL;
+  try {
+    parsed = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol === 'capacitor:' && parsed.hostname === 'localhost') return true;
+  if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname === 'localhost') return true;
+  if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname === '127.0.0.1') return true;
+  if (hostHeader) {
+    const reqHost = hostHeader.split(':')[0]?.toLowerCase();
+    if (reqHost && (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.toLowerCase() === reqHost) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface SignalingServerOptions {
+  store: IHostStore;
+  approver: OwnerApprover;
+  webRoot?: string | null;
+  iceServers?: Array<{ urls: string[] }>;
+}
+
+export class SignalingCore extends EventEmitter {
+  private readonly store: IHostStore;
+  private readonly approver: OwnerApprover;
+  private readonly webRoot: string | null;
+  private readonly iceServers: Array<{ urls: string[] }>;
+
+  private httpServer: http.Server | null = null;
+  private wss: WebSocketServer | null = null;
+  private boundPort = 0;
+
+  private pairSecret: Uint8Array | null = null;
+  private pairCode: string | null = null;
+  private pairExpiresAt: number | null = null;
+  private pairBadAttempts = 0;
+
+  private readonly ipRates = new Map<string, number[]>();
+  private readonly sessions = new Map<string, {
+    info: SignalingSession;
+    socket: VirtualSocket;
+    channel: SecureSignalChannel;
+  }>();
+
+  constructor(opts: SignalingServerOptions) {
+    super();
+    this.store = opts.store;
+    this.approver = opts.approver;
+    this.webRoot = opts.webRoot ?? null;
+    this.iceServers = opts.iceServers ?? [
+      { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    ];
+  }
+
+  get port(): number {
+    return this.boundPort;
+  }
+
+  generatePairCode(): PairStateSnapshot {
+    const secret = newPairSecret();
+    this.pairSecret = secret;
+    this.pairCode = formatPairCode(secret);
+    this.pairExpiresAt = Date.now() + PAIR_TTL_MS;
+    this.pairBadAttempts = 0;
+    const snap = this.getPairState();
+    this.emit('pairState', snap);
+    return snap;
+  }
+
+  clearPairCode(): void {
+    this.pairSecret = null;
+    this.pairCode = null;
+    this.pairExpiresAt = null;
+    this.pairBadAttempts = 0;
+    this.emit('pairState', this.getPairState());
+  }
+
+  getPairState(): PairStateSnapshot {
+    if (!this.pairSecret || !this.pairCode || !this.pairExpiresAt || Date.now() >= this.pairExpiresAt) {
+      return { active: false, code: null, expiresAt: null };
+    }
+    return { active: true, code: this.pairCode, expiresAt: this.pairExpiresAt };
+  }
+
+  listSessions(): SignalingSession[] {
+    return Array.from(this.sessions.values(), (s) => s.info);
+  }
+
+  getSession(sessionId: string): SignalingSession | null {
+    return this.sessions.get(sessionId)?.info ?? null;
+  }
+
+  kickSession(sessionId: string, reason = 'owner-disconnected'): void {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return;
+    entry.info.end(reason);
+  }
+
+  kickDevice(deviceId: string, reason = 'device-revoked'): void {
+    for (const entry of Array.from(this.sessions.values())) {
+      if (entry.info.deviceId === deviceId) {
+        entry.info.end(reason);
+      }
+    }
+  }
+
+  kickAll(reason = 'emergency-disconnect'): void {
+    for (const entry of Array.from(this.sessions.values())) {
+      entry.info.end(reason);
+    }
+  }
+
+  private checkIpRateLimit(ip: string): boolean {
+    const now = Date.now();
+    const cutoff = now - 60_000;
+    if (this.ipRates.size > 500) {
+      for (const [k, ts] of this.ipRates) {
+        const recent = ts.filter((t) => t > cutoff);
+        if (recent.length === 0) this.ipRates.delete(k);
+        else this.ipRates.set(k, recent);
+      }
+    }
+    const list = (this.ipRates.get(ip) ?? []).filter((t) => t > cutoff);
+    if (list.length >= 30) {
+      this.ipRates.set(ip, list);
+      return false;
+    }
+    list.push(now);
+    this.ipRates.set(ip, list);
+    return true;
+  }
+
+  async listen(port: number, host = '0.0.0.0'): Promise<number> {
+    if (this.httpServer) {
+      await this.close();
+    }
+
+    const server = http.createServer((req, res) => this.handleHttp(req, res));
+    const wss = new WebSocketServer({
+      noServer: true,
+      maxPayload: LIMITS.maxSignalBytes,
+    });
+
+    server.on('upgrade', (req, socket, head) => {
+      const reqUrl = req.url ?? '/';
+      const pathname = reqUrl.split('?')[0];
+      if (pathname !== SIGNAL_PATH) {
+        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      if (!isOriginAllowed(req.headers.origin, req.headers.host)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      const ip = req.socket.remoteAddress ?? 'unknown';
+      if (!this.checkIpRateLimit(ip)) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        this.attachWebSocket(ws, ip);
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+
+    const addr = server.address();
+    this.boundPort = typeof addr === 'object' && addr ? addr.port : port;
+    this.httpServer = server;
+    this.wss = wss;
+    return this.boundPort;
+  }
+
+  async close(): Promise<void> {
+    this.kickAll('server-shutdown');
+    if (this.wss) {
+      for (const client of this.wss.clients) {
+        try { client.terminate(); } catch { /* ignore */ }
+      }
+      await new Promise<void>((resolve) => this.wss!.close(() => resolve()));
+      this.wss = null;
+    }
+    if (this.httpServer) {
+      await new Promise<void>((resolve) => this.httpServer!.close(() => resolve()));
+      this.httpServer = null;
+    }
+    this.boundPort = 0;
+  }
+
+  private handleHttp(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const method = req.method ?? 'GET';
+    const urlPath = (req.url ?? '/').split('?')[0];
+
+    if (method === 'GET' && urlPath === '/api/host') {
+      const id = this.store.getIdentity();
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(JSON.stringify({
+        hostId: id.hostId,
+        hostName: id.hostName,
+        protocolVersion: PROTOCOL_VERSION,
+      }));
+      return;
+    }
+
+    if (method === 'GET' && urlPath === '/api/ice') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(JSON.stringify({ iceServers: this.iceServers }));
+      return;
+    }
+
+    if (method === 'GET' && this.webRoot) {
+      this.serveStatic(urlPath, res);
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Not found' }));
+  }
+
+  private serveStatic(urlPath: string, res: http.ServerResponse): void {
+    if (!this.webRoot || !fs.existsSync(this.webRoot)) {
+      res.writeHead(404);
+      res.end('Web client bundle not found');
+      return;
+    }
+    const clean = decodeURIComponent(urlPath === '/' ? '/index.html' : urlPath).replace(/^\/+/, '');
+    const resolved = path.resolve(this.webRoot, clean);
+    const rootResolved = path.resolve(this.webRoot);
+    if (!resolved.startsWith(rootResolved + path.sep) && resolved !== rootResolved) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+
+    let filePath = resolved;
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      // SPA fallback
+      filePath = path.join(rootResolved, 'index.html');
+    }
+    if (!fs.existsSync(filePath)) {
+      res.writeHead(404);
+      res.end('Not found');
+      return;
+    }
+
+    const ext = path.extname(filePath).toLowerCase();
+    const mime = MIME_TYPES[ext] ?? 'application/octet-stream';
+    res.writeHead(200, { 'Content-Type': mime });
+    fs.createReadStream(filePath).pipe(res);
+  }
+
+  private attachWebSocket(ws: WebSocket, remoteAddr: string): void {
+    const msgListeners: Array<(raw: string) => void> = [];
+    const closeListeners: Array<() => void> = [];
+
+    const vs: VirtualSocket = {
+      transport: 'direct',
+      remoteAddr,
+      send(data: string) {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(data);
+        }
+      },
+      close(code = 1000, reason = '') {
+        try { ws.close(code, reason); } catch { /* ignore */ }
+      },
+      onMessage(cb) { msgListeners.push(cb); },
+      onClose(cb) { closeListeners.push(cb); },
+    };
+
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        ws.close(1003, 'binary-not-allowed');
+        return;
+      }
+      const str = typeof data === 'string' ? data : data.toString('utf8');
+      for (const cb of msgListeners) cb(str);
+    });
+    ws.on('close', () => {
+      for (const cb of closeListeners) cb();
+    });
+    ws.on('error', () => {
+      for (const cb of closeListeners) cb();
+    });
+
+    this.handleVirtualConnection(vs);
+  }
+
+  handleVirtualConnection(socket: VirtualSocket): void {
+    type ConnState =
+      | { stage: 'init' }
+      | { stage: 'pair-pending' }
+      | { stage: 'auth-challenge'; device: PublicDevice; secret: Uint8Array; nc: string; nh: string }
+      | { stage: 'auth-pending' }
+      | { stage: 'authenticated'; sessionId: string; channel: SecureSignalChannel };
+
+    let state: ConnState = { stage: 'init' };
+    let closed = false;
+
+    const sendSignal = (msg: HostSignal): void => {
+      if (closed) return;
+      socket.send(JSON.stringify(msg));
+    };
+
+    const failAndClose = (msg: HostSignal, code = 1008, reason = 'rejected'): void => {
+      sendSignal(msg);
+      closed = true;
+      socket.close(code, reason);
+    };
+
+    socket.onClose(() => {
+      closed = true;
+      if (state.stage === 'authenticated') {
+        const sid = state.sessionId;
+        if (this.sessions.delete(sid)) {
+          this.emit('sessionClose', sid, 'disconnected');
+        }
+      }
+    });
+
+    socket.onMessage(async (raw: string) => {
+      if (closed) return;
+      if (Buffer.byteLength(raw, 'utf8') > LIMITS.maxSignalBytes) {
+        closed = true;
+        socket.close(1009, 'payload-too-large');
+        return;
+      }
+
+      let msg: ClientSignal;
+      try {
+        msg = JSON.parse(raw) as ClientSignal;
+      } catch {
+        closed = true;
+        socket.close(1008, 'invalid-json');
+        return;
+      }
+      if (!msg || typeof msg !== 'object' || typeof (msg as { t?: unknown }).t !== 'string') {
+        closed = true;
+        socket.close(1008, 'invalid-message');
+        return;
+      }
+
+      // ── 1. Pairing ──
+      if (msg.t === 'pair.req') {
+        if (state.stage !== 'init') {
+          failAndClose({ t: 'pair.denied', reason: 'invalid-state' });
+          return;
+        }
+        if (
+          msg.v !== PROTOCOL_VERSION ||
+          !isId(msg.deviceId) ||
+          typeof msg.deviceName !== 'string' ||
+          msg.deviceName.length === 0 ||
+          msg.deviceName.length > LIMITS.maxDeviceName ||
+          typeof msg.platform !== 'string' ||
+          msg.platform.length === 0 ||
+          msg.platform.length > 32 ||
+          !isB64(msg.nc, 128) ||
+          !isB64(msg.mac, 128)
+        ) {
+          failAndClose({ t: 'pair.denied', reason: 'malformed-request' });
+          return;
+        }
+
+        if (!this.pairSecret || !this.pairExpiresAt || Date.now() >= this.pairExpiresAt) {
+          this.clearPairCode();
+          failAndClose({ t: 'pair.denied', reason: 'no-active-pairing' });
+          return;
+        }
+
+        if (!verifyPairRequest(this.pairSecret, msg)) {
+          this.pairBadAttempts++;
+          if (this.pairBadAttempts >= PAIR_MAX_BAD_ATTEMPTS) {
+            this.generatePairCode();
+          }
+          failAndClose({ t: 'pair.denied', reason: 'invalid-code' });
+          return;
+        }
+
+        // Single-use: consume pairing secret immediately
+        const consumedSecret = new Uint8Array(this.pairSecret);
+        this.clearPairCode();
+        state = { stage: 'pair-pending' };
+        sendSignal({ t: 'pair.pending' });
+
+        const deviceSecret = randomBytes(32);
+        const fingerprint = shortFingerprint(deviceSecret);
+        const approved = await this.requestApprovalWithTimeout({
+          id: `pair-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          kind: 'pair',
+          deviceId: msg.deviceId,
+          deviceName: msg.deviceName,
+          platform: msg.platform,
+          fingerprint,
+          expiresAt: Date.now() + APPROVAL_TIMEOUT_MS,
+        });
+
+        if (closed) return;
+        if (!approved) {
+          failAndClose({ t: 'pair.denied', reason: 'owner-denied' });
+          return;
+        }
+
+        const identity = this.store.getIdentity();
+        const saved = this.store.saveNewDevice(
+          {
+            deviceId: msg.deviceId,
+            name: msg.deviceName,
+            platform: msg.platform,
+            fingerprint,
+            perms: [...DEFAULT_PERMISSIONS],
+            unattended: false,
+            pairedAt: Date.now(),
+            lastSeen: Date.now(),
+          },
+          deviceSecret,
+        );
+        this.emit('devicesChanged', this.store.listDevices());
+
+        const nh = newNonce();
+        const box = sealDeviceSecret(consumedSecret, msg.nc, nh, identity.hostId, saved.deviceId, deviceSecret);
+        sendSignal({
+          t: 'pair.ok',
+          hostId: identity.hostId,
+          hostName: identity.hostName,
+          nh,
+          box,
+        });
+        return;
+      }
+
+      // ── 2. Auth Hello ──
+      if (msg.t === 'auth.hello') {
+        if (state.stage !== 'init') {
+          failAndClose({ t: 'auth.fail', reason: 'invalid-state' });
+          return;
+        }
+        if (msg.v !== PROTOCOL_VERSION || !isId(msg.deviceId) || !isB64(msg.nc, 128)) {
+          failAndClose({ t: 'auth.fail', reason: 'malformed-request' });
+          return;
+        }
+
+        const device = this.store.getDevice(msg.deviceId);
+        const secret = this.store.getDeviceSecret(msg.deviceId);
+        if (!device || !secret) {
+          failAndClose({ t: 'auth.fail', reason: 'unknown-device' });
+          return;
+        }
+
+        const identity = this.store.getIdentity();
+        const nh = newNonce();
+        state = { stage: 'auth-challenge', device, secret, nc: msg.nc, nh };
+        sendSignal({
+          t: 'auth.challenge',
+          hostId: identity.hostId,
+          hostName: identity.hostName,
+          nh,
+        });
+        return;
+      }
+
+      // ── 3. Auth Proof ──
+      if (msg.t === 'auth.proof') {
+        if (state.stage !== 'auth-challenge') {
+          failAndClose({ t: 'auth.fail', reason: 'invalid-state' });
+          return;
+        }
+        if (!isB64(msg.mac, 128)) {
+          failAndClose({ t: 'auth.fail', reason: 'malformed-proof' });
+          return;
+        }
+
+        const { device, secret, nc, nh } = state;
+        const identity = this.store.getIdentity();
+        if (!verifyClientAuthProof(secret, msg.mac, device.deviceId, identity.hostId, nc, nh)) {
+          failAndClose({ t: 'auth.fail', reason: 'bad-proof' });
+          return;
+        }
+
+        // Re-check device wasn't revoked mid-handshake
+        const freshDevice = this.store.getDevice(device.deviceId);
+        if (!freshDevice) {
+          failAndClose({ t: 'auth.fail', reason: 'unknown-device' });
+          return;
+        }
+
+        const settings = this.store.getSettings();
+        const unattendedOk = settings.allowUnattended && freshDevice.unattended;
+
+        if (!unattendedOk) {
+          state = { stage: 'auth-pending' };
+          sendSignal({ t: 'auth.pending' });
+          const approved = await this.requestApprovalWithTimeout({
+            id: `auth-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            kind: 'session',
+            deviceId: freshDevice.deviceId,
+            deviceName: freshDevice.name,
+            platform: freshDevice.platform,
+            fingerprint: freshDevice.fingerprint,
+            expiresAt: Date.now() + APPROVAL_TIMEOUT_MS,
+          });
+          if (closed) return;
+          if (!approved) {
+            failAndClose({ t: 'auth.fail', reason: 'owner-denied' });
+            return;
+          }
+        }
+
+        // Re-check device & concurrent session limit
+        const latestDevice = this.store.getDevice(freshDevice.deviceId);
+        if (!latestDevice) {
+          failAndClose({ t: 'auth.fail', reason: 'unknown-device' });
+          return;
+        }
+        if (this.sessions.size >= MAX_CONCURRENT_SESSIONS) {
+          failAndClose({ t: 'auth.fail', reason: 'max-sessions' });
+          return;
+        }
+
+        const sk = deriveSessionKey(secret, nc, nh);
+        const channel = new SecureSignalChannel(sk, 'host');
+        const hostProof = hostAuthProof(secret, latestDevice.deviceId, identity.hostId, nc, nh);
+        this.store.touchDevice(latestDevice.deviceId);
+
+        const sessionId = `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        const sessionInfo: SignalingSession = {
+          sessionId,
+          deviceId: latestDevice.deviceId,
+          deviceName: latestDevice.name,
+          platform: latestDevice.platform,
+          perms: [...latestDevice.perms],
+          transport: socket.transport,
+          remoteAddr: socket.remoteAddr,
+          startedAt: Date.now(),
+          sendBody: (body: SignalBody) => {
+            if (closed) return;
+            sendSignal(channel.seal(body));
+          },
+          end: (reason: string) => {
+            if (closed) return;
+            failAndClose({ t: 'session.end', reason }, 1000, reason);
+            if (this.sessions.delete(sessionId)) {
+              this.emit('sessionClose', sessionId, reason);
+            }
+          },
+        };
+
+        state = { stage: 'authenticated', sessionId, channel };
+        this.sessions.set(sessionId, { info: sessionInfo, socket, channel });
+
+        sendSignal({
+          t: 'auth.ok',
+          mac: hostProof,
+          perms: latestDevice.perms,
+          expiresAt: Date.now() + 24 * 3600 * 1000,
+        });
+
+        this.emit('sessionOpen', sessionInfo);
+        return;
+      }
+
+      // ── 4. Sealed post-auth signaling ──
+      if (msg.t === 'sig') {
+        if (state.stage !== 'authenticated') {
+          failAndClose({ t: 'auth.fail', reason: 'not-authenticated' });
+          return;
+        }
+        const body = state.channel.open(msg);
+        if (!body) {
+          const sid = state.sessionId;
+          failAndClose({ t: 'session.end', reason: 'security-error' }, 1008, 'security-error');
+          if (this.sessions.delete(sid)) {
+            this.emit('sessionClose', sid, 'security-error');
+          }
+          return;
+        }
+        this.emit('sessionSignal', state.sessionId, body);
+        return;
+      }
+
+      closed = true;
+      socket.close(1008, 'unknown-message');
+    });
+  }
+
+  private requestApprovalWithTimeout(req: ApprovalRequest): Promise<boolean> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(false);
+        }
+      }, Math.max(1000, req.expiresAt - Date.now()));
+
+      this.approver.requestApproval(req).then(
+        (ok) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(Boolean(ok));
+          }
+        },
+        () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(false);
+          }
+        },
+      );
+    });
+  }
+}
