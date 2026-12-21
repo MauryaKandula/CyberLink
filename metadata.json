@@ -1,0 +1,6 @@
+{
+  "name": "CyberLink Remote Deck",
+  "description": "Cyberpunk wireless mouse, tactical keyboard, and real-time remote desktop controller for smartphone-to-PC screen control.",
+  "requestFramePermissions": ["display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

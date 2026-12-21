@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="96" fill="#07090E"/>
+  <rect x="24" y="24" width="464" height="464" rx="76" stroke="#00F0FF" stroke-width="8" stroke-opacity="0.4"/>
+  <!-- Wireless Signal Arcs -->
+  <path d="M186 130C225 98 287 98 326 130" stroke="#FCEE0A" stroke-width="16" stroke-linecap="round"/>
+  <path d="M214 166C239 146 273 146 298 166" stroke="#00F0FF" stroke-width="14" stroke-linecap="round"/>
+  <!-- Cyberpunk Mouse Body -->
+  <rect x="176" y="196" width="160" height="220" rx="80" fill="#0D1322" stroke="#00F0FF" stroke-width="14"/>
+  <line x1="256" y1="196" x2="256" y2="290" stroke="#00F0FF" stroke-width="12"/>
+  <line x1="176" y1="290" x2="336" y2="290" stroke="#00F0FF" stroke-width="10" stroke-opacity="0.6"/>
+  <!-- Scroll Wheel -->
+  <rect x="244" y="224" width="24" height="44" rx="12" fill="#FCEE0A"/>
+</svg>

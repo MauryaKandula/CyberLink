@@ -1,0 +1,14 @@
+node_modules
+dist
+dev-dist
+coverage
+.git
+.github
+.aistudio
+.playwright-cli
+.env*
+!.env.example
+__pycache__
+*.pyc
+*.log
+/cyberdeck-*.png
