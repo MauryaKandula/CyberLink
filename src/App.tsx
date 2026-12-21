@@ -122,12 +122,18 @@ export default function App() {
   const [initialPairCode, setInitialPairCode] = useState<string>('');
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [activeDeviceName, setActiveDeviceName] = useState<string | null>(null);
+  const [activeDeviceId, setActiveDeviceId] = useState<string | null>(null);
+  const activeDeviceIdRef = useRef<string | null>(null);
   const [pairedDevices, setPairedDevices] = useState<PairedDevice[]>([]);
 
   useEffect(() => {
     sessionTokenRef.current = sessionToken;
     if (sessionToken) setAuthNotice(null);
   }, [sessionToken]);
+
+  useEffect(() => {
+    activeDeviceIdRef.current = activeDeviceId;
+  }, [activeDeviceId]);
 
   useEffect(() => {
     const parsed = parsePairingHash(window.location.hash);
@@ -341,6 +347,7 @@ export default function App() {
       if (Array.isArray(data.devices)) setPairedDevices(data.devices);
       setSessionToken(null);
       setActiveDeviceName(null);
+      setActiveDeviceId(null);
     } catch {
       // Ignore
     }
@@ -356,6 +363,11 @@ export default function App() {
         });
         const data = await res.json();
         if (Array.isArray(data.devices)) setPairedDevices(data.devices);
+        if (activeDeviceIdRef.current === deviceId) {
+          setSessionToken(null);
+          setActiveDeviceName(null);
+          setActiveDeviceId(null);
+        }
       } catch {
         // Ignore
       }
@@ -367,6 +379,7 @@ export default function App() {
   useEffect(() => {
     let reconnectTimer: number | null = null;
     let pingTimer: number | null = null;
+    let reconnectAttempt = 0;
     let isUnmounted = false;
 
     const rtcClient = new CyberLinkWebRtcClient({
@@ -386,6 +399,17 @@ export default function App() {
     });
     webrtcRef.current = rtcClient;
 
+    fetch('/api/ice-servers')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!isUnmounted && Array.isArray(data?.iceServers)) {
+          rtcClient.updateIceServers(data.iceServers);
+        }
+      })
+      .catch(() => {
+        // Falls back cleanly to built-in Google STUN defaults
+      });
+
     const connect = () => {
       if (isUnmounted) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -394,6 +418,7 @@ export default function App() {
 
       socket.onopen = () => {
         if (isUnmounted) return;
+        reconnectAttempt = 0;
         setWsConnected(true);
         socket.send(
           JSON.stringify({
@@ -430,9 +455,13 @@ export default function App() {
             setReceivedFiles((prev) => [msg.file, ...prev.slice(0, 9)]);
           } else if (msg.type === 'pairing:updated' && Array.isArray(msg.devices)) {
             setPairedDevices(msg.devices);
-          } else if (msg.type === 'session:revoked' && msg.scope === 'all') {
+          } else if (
+            msg.type === 'session:revoked' &&
+            (msg.scope === 'all' || (msg.deviceId && msg.deviceId === activeDeviceIdRef.current))
+          ) {
             setSessionToken(null);
             setActiveDeviceName(null);
+            setActiveDeviceId(null);
           } else if (msg.type === 'auth:denied') {
             setAuthNotice(`Pairing required for ${String(msg.requiredScope || msg.action || 'control')}. Open Pair & Install.`);
           } else if (msg.type === 'room:init' && msg.state) {
@@ -483,14 +512,26 @@ export default function App() {
           window.clearInterval(pingTimer);
           pingTimer = null;
         }
-        reconnectTimer = window.setTimeout(connect, 2000);
+        const delayMs = Math.min(15000, 1000 * Math.pow(2, reconnectAttempt));
+        reconnectAttempt = Math.min(reconnectAttempt + 1, 5);
+        reconnectTimer = window.setTimeout(connect, delayMs);
       };
     };
+
+    const handleOnline = () => {
+      if (isUnmounted) return;
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      reconnectAttempt = 0;
+      connect();
+    };
+    window.addEventListener('online', handleOnline);
 
     connect();
 
     return () => {
       isUnmounted = true;
+      window.removeEventListener('online', handleOnline);
       if (pingTimer) window.clearInterval(pingTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       rtcClient.close();
@@ -912,11 +953,13 @@ export default function App() {
     [handleSendTextStream, recordProtocolFrame]
   );
 
-  const handleStartScreenShare = async () => {
+  const handleStartScreenShare = async (
+    targetFrameRate: number = 15
+  ): Promise<MediaStream | null> => {
     try {
-      if (!navigator.mediaDevices?.getDisplayMedia) return;
+      if (!navigator.mediaDevices?.getDisplayMedia) return null;
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: 15 },
+        video: { frameRate: Math.max(15, Math.min(60, targetFrameRate)) },
         audio: false,
       });
       screenStreamRef.current = stream;
@@ -933,6 +976,9 @@ export default function App() {
 
       handleUpdateDesktop({ isScreenSharing: true });
 
+      if (screenIntervalRef.current) {
+        window.clearInterval(screenIntervalRef.current);
+      }
       screenIntervalRef.current = window.setInterval(() => {
         if (!ctx || video.readyState < 2) return;
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -953,8 +999,9 @@ export default function App() {
       stream.getVideoTracks()[0].onended = () => {
         handleStopScreenShare();
       };
+      return stream;
     } catch {
-      // Cancelled
+      return null;
     }
   };
 
@@ -991,19 +1038,23 @@ export default function App() {
       handleBrowserCommand(
         macro.payload as 'back' | 'forward' | 'refresh' | 'home' | 'newtab' | 'closetab'
       );
+    } else if (macro.commandType === 'power') {
+      handlePowerCommand(
+        macro.payload as 'sleep' | 'reboot' | 'shutdown' | 'hibernate' | 'logoff' | 'altf4'
+      );
     }
   };
 
-  const handleStartWebRtcWithStream = () => {
+  const handleStartWebRtcWithStream = async () => {
     const profile = selectAdaptiveProfile(
       qualityProfile,
       wsRttMs,
       webrtcStats?.packetLossPct || 0
     );
-    handleStartScreenShare();
-    if (screenStreamRef.current && webrtcRef.current) {
+    const stream = await handleStartScreenShare(profile.frameRate);
+    if (stream && webrtcRef.current) {
       webrtcRef.current
-        .startHostBroadcast(screenStreamRef.current, profile.maxBitrateKbps)
+        .startHostBroadcast(stream, profile.maxBitrateKbps)
         .catch(() => {});
     }
   };
@@ -1369,7 +1420,7 @@ export default function App() {
                 onSendTextStream={handleSendTextStream}
                 onExecuteShortcut={handleExecuteShortcut}
                 lastKey={lastKey}
-                onStartScreenShare={handleStartScreenShare}
+                onStartScreenShare={() => void handleStartWebRtcWithStream()}
                 onStopScreenShare={handleStopScreenShare}
               />
             )}
@@ -1497,7 +1548,7 @@ export default function App() {
                   onClick={
                     desktop.isScreenSharing
                       ? handleStopScreenShare
-                      : handleStartScreenShare
+                      : () => void handleStartWebRtcWithStream()
                   }
                   className="px-2.5 py-1 rounded-lg bg-[#05080F] hover:bg-[#00F0FF]/20 border border-[#00F0FF]/40 text-xs font-mono text-[#00F0FF] flex items-center gap-1 whitespace-nowrap cursor-pointer"
                 >
@@ -1607,6 +1658,7 @@ export default function App() {
         onSessionApproved={(token, device) => {
           setSessionToken(token);
           setActiveDeviceName(device.name);
+          setActiveDeviceId(device.id);
           setInitialPairCode('');
         }}
         onRevokeAll={handleRevokeAllSessions}

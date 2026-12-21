@@ -35,5 +35,10 @@ Last updated: `2026-12-21`
 - Native Android APK / Gradle compilation (requires Android Studio / SDK; WebAPK/PWA is live today, and `android/capacitor.config.json` + `android/README.md` provide the Capacitor/TWA build path).
 - External coturn TURN relay infrastructure for strict symmetric NAT internet traversal (`TURN_URLS` + `TURN_SHARED_SECRET` or `ICE_SERVERS` supported).
 
-## Verification Status
-- Verified after latest edits: `npm test` (15/15), `npm run lint`, `npm run build`, `node --check server.ts`, `python3 -m py_compile companion/wifi_mouse_server.py`, `python3 companion/wifi_mouse_server.py --selftest`, and live `/api/health`, `/api/ice-servers`, `/api/diagnostics`, CORS 403, and unauthenticated WS `auth:denied` checks on port `3000`.
+## Verification Status & Release Gate (v1.0.0)
+- **Fixed in Final Release Pass**:
+  - `Dockerfile`: copied `src/utils/networkConfig.ts` into runner stage (fixed critical production boot crash) and set explicit `ENV ALLOW_LAN_BRIDGE=false` / `ENV REQUIRE_PAIRING_AUTH=true`.
+  - `.github/workflows/ci.yml`: added `python3 companion/wifi_mouse_server.py --selftest`.
+  - `src/App.tsx`: fixed async WebRTC host broadcast startup (awaits `getDisplayMedia`, loads `/api/ice-servers`, unified all 3 mirror triggers), fixed per-device revocation clearing `sessionToken`, wired `power` macros in Custom Command Deck, and upgraded WS reconnect to bounded exponential backoff + browser `online` listener.
+  - Added `QUICKSTART.md` and `RELEASE_NOTES.md`.
+- **Verdict**: `CONDITIONAL` (all web/server/security/test/build checks passing; external Windows DXGI/NVENC GPU testing, native Android APK compilation, and optional coturn TURN relay testing require external hardware/toolchains).

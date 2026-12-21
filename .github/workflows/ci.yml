@@ -38,5 +38,7 @@ jobs:
       - name: Verify server.ts syntax under Node 22
         run: node --check server.ts
 
-      - name: Verify Python companion syntax
-        run: python3 -m py_compile companion/wifi_mouse_server.py
+      - name: Verify Python companion syntax and selftest
+        run: |
+          python3 -m py_compile companion/wifi_mouse_server.py
+          python3 companion/wifi_mouse_server.py --selftest
