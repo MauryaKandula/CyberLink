@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import jsQR from 'jsqr';
 import { ArrowLeft, Camera, KeyRound, Link2, Loader2, QrCode, X } from 'lucide-react';
 import { hostStore, pairWithHost, parsePairLink } from '../net';
 import type { PairLink, SavedHost } from '../net/types';
@@ -103,9 +102,12 @@ export function PairView({ initialPairLink, onPaired, onCancel }: PairViewProps)
         const detector = BarcodeDetectorCtor
           ? new BarcodeDetectorCtor({ formats: ['qr_code'] })
           : null;
+        let jsQrFn: typeof import('jsqr')['default'] | null = null;
+        let scanInFlight = false;
 
         timer = window.setInterval(async () => {
-          if (stopped || !videoRef.current || videoRef.current.readyState < 2) return;
+          if (stopped || scanInFlight || !videoRef.current || videoRef.current.readyState < 2) return;
+          scanInFlight = true;
           const v = videoRef.current;
           try {
             let raw: string | null = null;
@@ -113,6 +115,9 @@ export function PairView({ initialPairLink, onPaired, onCancel }: PairViewProps)
               const codes = await detector.detect(v);
               if (codes.length > 0 && codes[0].rawValue) raw = codes[0].rawValue;
             } else {
+              if (!jsQrFn) {
+                jsQrFn = (await import('jsqr')).default;
+              }
               const canvas = canvasRef.current;
               if (!canvas) return;
               const w = Math.min(640, v.videoWidth || 640);
@@ -123,7 +128,7 @@ export function PairView({ initialPairLink, onPaired, onCancel }: PairViewProps)
               if (!ctx) return;
               ctx.drawImage(v, 0, 0, w, h);
               const img = ctx.getImageData(0, 0, w, h);
-              const decoded = jsQR(img.data, w, h, { inversionAttempts: 'dontInvert' });
+              const decoded = jsQrFn(img.data, w, h, { inversionAttempts: 'dontInvert' });
               if (decoded?.data) raw = decoded.data;
             }
 
@@ -139,6 +144,8 @@ export function PairView({ initialPairLink, onPaired, onCancel }: PairViewProps)
             }
           } catch {
             // Ignore per-frame decode errors
+          } finally {
+            scanInFlight = false;
           }
         }, 100);
       } catch (err) {

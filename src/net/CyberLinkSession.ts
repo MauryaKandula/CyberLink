@@ -148,6 +148,7 @@ export class CyberLinkSession implements ICyberLinkSession {
   // Stats & RTT
   private lastStats: LiveStats | null = null;
   private lastInputRttMs: number | null = null;
+  private statsInFlight = false;
   private prevBytesReceived = 0;
   private prevStatsTimestamp = 0;
   private prevPacketsReceived = 0;
@@ -796,11 +797,13 @@ export class CyberLinkSession implements ICyberLinkSession {
 
     this.statsTimer = setInterval(() => {
       if (this.pc !== pc || this.userDisconnected) return;
+      if (this.listeners.stats.size === 0 || this.statsInFlight) return;
       void this.collectStats(pc);
     }, STATS_INTERVAL_MS);
   }
 
   private async collectStats(pc: RTCPeerConnection): Promise<void> {
+    this.statsInFlight = true;
     try {
       const report = await pc.getStats();
       let rttMs: number | null = null;
@@ -924,6 +927,8 @@ export class CyberLinkSession implements ICyberLinkSession {
       this.emit('stats', live);
     } catch {
       // Ignore stats collection failures during teardown
+    } finally {
+      this.statsInFlight = false;
     }
   }
 

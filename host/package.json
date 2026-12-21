@@ -32,13 +32,16 @@
   "build": {
     "appId": "dev.cyberlink.host",
     "productName": "CyberLink Host",
+    "asar": true,
+    "compression": "maximum",
     "directories": {
       "output": "release",
       "buildResources": "build"
     },
     "files": [
       "dist/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/koffi/build/koffi/!(win32_x64)/**"
     ],
     "asarUnpack": [
       "node_modules/koffi/**/*",

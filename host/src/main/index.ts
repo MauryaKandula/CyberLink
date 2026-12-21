@@ -29,7 +29,7 @@ import {
   type StreamProfileId,
 } from '../../../shared/protocol';
 import { FileReceiver } from './files';
-import { createInputInjector, type InputInjector } from './input';
+import { createInputInjector, type Bounds, type InputInjector } from './input';
 import { listHostMonitors, type HostMonitor } from './monitors';
 import { executePowerAction, getEnabledPowerActions } from './power';
 import { RelayClient } from './relay';
@@ -108,6 +108,7 @@ interface RuntimeSession {
   sig: SignalingSession;
   profile: StreamProfileId;
   monitorId: string;
+  monitorBounds: Bounds | null;
   stats: StreamStatsSnapshot | null;
   files: FileReceiver;
 }
@@ -190,9 +191,8 @@ async function main(): Promise<void> {
   }
 
   function broadcastSnapshot(): void {
-    const snap = buildSnapshot();
-    if (dashboardWin && !dashboardWin.isDestroyed()) {
-      dashboardWin.webContents.send('host:stateUpdate', snap);
+    if (dashboardWin && !dashboardWin.isDestroyed() && dashboardWin.isVisible()) {
+      dashboardWin.webContents.send('host:stateUpdate', buildSnapshot());
     }
     updateTrayMenu();
     updateOverlayWindow();
@@ -346,6 +346,7 @@ async function main(): Promise<void> {
       sig,
       profile: settings.defaultProfile,
       monitorId: primaryMon?.id ?? '0',
+      monitorBounds: primaryMon?.physicalBounds ?? null,
       stats: null,
       files: new FileReceiver(
         () => store.getSettings().downloadDir,
@@ -397,7 +398,10 @@ async function main(): Promise<void> {
         cachedMonitors[0];
       const profile = isStreamProfileId(body.profile) ? body.profile : store.getSettings().defaultProfile;
       rs.profile = profile;
-      if (mon) rs.monitorId = mon.id;
+      if (mon) {
+        rs.monitorId = mon.id;
+        rs.monitorBounds = mon.physicalBounds;
+      }
       const wantAudio = Boolean(body.audio) && rs.sig.perms.includes('audio');
 
       const cap = ensureCaptureWindow();
@@ -475,8 +479,8 @@ async function main(): Promise<void> {
     if (frame.op === 'rel') {
       inputInjector.relMove(frame.dx, frame.dy);
     } else if (frame.op === 'abs') {
-      const mon = cachedMonitors.find((m) => m.id === rs.monitorId) ?? cachedMonitors[0];
-      if (mon) inputInjector.absMove(frame.x, frame.y, mon.physicalBounds);
+      const bounds = rs.monitorBounds ?? cachedMonitors[0]?.physicalBounds;
+      if (bounds) inputInjector.absMove(frame.x, frame.y, bounds);
     } else if (frame.op === 'gamepad') {
       inputInjector.gamepad(frame.s);
     }
@@ -532,6 +536,7 @@ async function main(): Promise<void> {
         const mon = cachedMonitors.find((m) => m.id === msg.id);
         if (mon && captureWin && !captureWin.isDestroyed()) {
           rs.monitorId = mon.id;
+          rs.monitorBounds = mon.physicalBounds;
           captureWin.webContents.send('capture:monitor', sessionId, mon.sourceId);
           sendCtrl(sessionId, { k: 'monitor', id: mon.id });
           broadcastSnapshot();
