@@ -1,372 +1,743 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   X,
   Download,
   Smartphone,
+  ShieldCheck,
+  KeyRound,
+  Trash2,
+  Cast,
+  Gauge,
+  AlertTriangle,
+  Wifi,
+  Globe,
+  RefreshCw,
   Copy,
   Check,
+  Activity,
   Terminal,
-  Wifi,
-  Cast,
-  Code2,
+  QrCode,
 } from 'lucide-react';
 import { usePWAInstall } from '../utils/usePWAInstall';
+import {
+  ALL_SCOPES,
+  PairedDevice,
+  PermissionScope,
+  STREAM_QUALITY_PROFILES,
+  StreamQualityProfile,
+  isPrivateLanAddress,
+} from '../utils/astraEngine';
+import type { ConnectionModeStatus } from '../utils/networkConfig';
+
+interface DiagnosticsResponse {
+  timestamp: number;
+  serverStatus: string;
+  requirePairingAuth: boolean;
+  lanBridgeEnabled: boolean;
+  corsMode: string;
+  iceMode: string;
+  turnEnabled: boolean;
+  turnTtlSeconds: number;
+  stunFallbackActive: boolean;
+  activeRooms: number;
+  activePairedDevices: number;
+  uptimeSeconds: number;
+  modes: ConnectionModeStatus[];
+}
 
 interface PairDeviceModalProps {
   isOpen: boolean;
   onClose: () => void;
+  roomId: string;
   wifiIp: string;
   wifiPort: number;
   connectedClients: number;
+  wsRttMs: number | null;
+  wsConnected: boolean;
+  webrtcConnected: boolean;
+  initialPairCode?: string;
+  authNotice?: string | null;
   isScreenSharing: boolean;
   onStartScreenShare: () => void;
   onStopScreenShare: () => void;
+  qualityProfile: StreamQualityProfile['id'];
+  onChangeQualityProfile: (profile: StreamQualityProfile['id']) => void;
+  pairedDevices: PairedDevice[];
+  onRefreshDevices: () => void;
+  onSessionApproved: (token: string, device: PairedDevice) => void;
+  onRevokeAll: () => void;
+  onRevokeDevice: (deviceId: string) => void;
 }
+
+type ModalTab = 'wizard' | 'diagnostics' | 'install';
+
+const WIN_INSTALL_CMD = `.\\companion\\install_windows.ps1 -EnableScreen -RequireToken -ConfigureFirewall`;
+const WIN_MANUAL_CMD = `pip install -r companion/requirements.txt && python companion/wifi_mouse_server.py --enable-screen --require-token`;
+const ANDROID_CAP_CMD = `npm ci && npm run build && npm install -D @capacitor/cli @capacitor/core @capacitor/android && npx cap add android && npx cap sync android && npx cap open android`;
 
 export const PairDeviceModal: React.FC<PairDeviceModalProps> = ({
   isOpen,
   onClose,
+  roomId,
   wifiIp,
   wifiPort,
+  wsRttMs,
+  wsConnected,
+  webrtcConnected,
+  initialPairCode = '',
+  authNotice = null,
   isScreenSharing,
   onStartScreenShare,
   onStopScreenShare,
+  qualityProfile,
+  onChangeQualityProfile,
+  pairedDevices,
+  onRefreshDevices,
+  onSessionApproved,
+  onRevokeAll,
+  onRevokeDevice,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
-  const [copiedScript, setCopiedScript] = useState(false);
-  const [apkTriggered, setApkTriggered] = useState(false);
+  const [activeTab, setActiveTab] = useState<ModalTab>('wizard');
+  const [pairingCode, setPairingCode] = useState<string | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  const [codeInput, setCodeInput] = useState(initialPairCode);
+  const [deviceName, setDeviceName] = useState('Mobile Device');
+  const [selectedScopes, setSelectedScopes] = useState<PermissionScope[]>([
+    'input',
+    'screen',
+    'clipboard',
+    'files',
+  ]);
+  const [selectedMode, setSelectedMode] = useState<'local-lan' | 'direct-p2p' | 'turn-relay'>(
+    'direct-p2p'
+  );
+  const [authMessage, setAuthMessage] = useState<string | null>(null);
+  const [unattendedConsent, setUnattendedConsent] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsResponse | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialPairCode) setCodeInput(initialPairCode);
+  }, [initialPairCode]);
+
+  const runDiagnostics = useCallback(async () => {
+    setDiagLoading(true);
+    try {
+      const res = await fetch(
+        `/api/diagnostics?targetIp=${encodeURIComponent(wifiIp || '')}`
+      );
+      if (res.ok) {
+        const data: DiagnosticsResponse = await res.json();
+        setDiagnostics(data);
+        const lan = data.modes.find((m) => m.id === 'local-lan');
+        const turn = data.modes.find((m) => m.id === 'turn-relay');
+        if (lan?.available) setSelectedMode('local-lan');
+        else if (turn?.available) setSelectedMode('turn-relay');
+        else setSelectedMode('direct-p2p');
+      }
+    } catch {
+      // Non-fatal in offline/PWA mode
+    } finally {
+      setDiagLoading(false);
+    }
+  }, [wifiIp]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    onRefreshDevices();
+    runDiagnostics();
+  }, [isOpen, onRefreshDevices, runDiagnostics]);
+
+  useEffect(() => {
+    if (!pairingCode) {
+      setQrDataUrl(null);
+      return;
+    }
+    let cancelled = false;
+    // Use URL fragment (#) so single-use pairing code never hits server access logs / Referer
+    const pairUrl = `${window.location.origin}${window.location.pathname}#pair=${encodeURIComponent(
+      roomId
+    )}&code=${encodeURIComponent(pairingCode)}`;
+    QRCode.toDataURL(pairUrl, {
+      width: 168,
+      margin: 1,
+      color: { dark: '#00F0FF', light: '#05080F' },
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setQrDataUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pairingCode, roomId]);
 
   if (!isOpen) return null;
 
-  const pythonServerScript = `#!/usr/bin/env python3
-"""
-CYBERDECK 2077 // Open-Source 4-Port WiFi Mouse Compatible PC Receiver
-- UDP 2008: Auto-Discovery ("mouse server search" -> "BC  2<hostname>")
-- UDP 1980: Low-Latency Pointer ("m <dx> <dy>")
-- TCP 1978: Control ("system windows 10.0", mos, key, utf8text, drag, media, browser)
-- Full version with optional HTTP 1979 MJPEG streaming: companion/wifi_mouse_server.py
-Install: pip install pyautogui
-"""
-import os, socket, threading, pyautogui
-
-pyautogui.FAILSAFE = True
-HOST_IP = "${wifiIp}"
-TCP_PORT = ${wifiPort}
-KEY_MAP = {"RTN": "enter", "BACK": "backspace", "ESC": "esc", "LWIN": "win", "UP": "up", "DOWN": "down", "LEFT": "left", "RIGHT": "right", "DEL": "delete", "PGUP": "pageup", "PGDN": "pagedown", "INS": "insert"}
-
-def udp_discovery_2008():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("0.0.0.0", 2008))
-    while True:
-        data, addr = s.recvfrom(1024)
-        if b"mouse server search" in data:
-            s.sendto(f"BC  2{socket.gethostname()}".encode(), addr)
-
-def udp_pointer_1980():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("0.0.0.0", 1980))
-    while True:
-        line = s.recv(1024).decode("utf-8", errors="ignore").strip()
-        parts = line.replace("mos m", "m").split()
-        if len(parts) >= 3 and parts[0] == "m":
-            pyautogui.moveRel(float(parts[1]), float(parts[2]), _pause=False)
-
-def handle_client(conn):
-    with conn:
-        conn.sendall(b"system windows 10.0\\n")
-        for line in conn.makefile("r", encoding="utf-8", errors="ignore"):
-            cmd = line.strip()
-            if cmd == "mos  1c": pyautogui.click()
-            elif cmd == "mos  5R r u": pyautogui.rightClick()
-            elif cmd == "mos  5R m u": pyautogui.middleClick()
-            elif cmd == "mos  3w 1": pyautogui.scroll(-120)
-            elif cmd == "mos  3w 2": pyautogui.scroll(120)
-            elif cmd == "drag start": pyautogui.mouseDown()
-            elif cmd == "drag end": pyautogui.mouseUp()
-            elif cmd.startswith("utf8text "): pyautogui.write(cmd[9:])
-            elif cmd.startswith("key [R] "):
-                parts = cmd.split()
-                if len(parts) >= 4:
-                    k = KEY_MAP.get(parts[2].upper(), parts[2].lower())
-                    (pyautogui.keyDown if parts[3] == "d" else pyautogui.keyUp)(k)
-            elif cmd.startswith("media "):
-                action = {"play": "playpause", "next": "nexttrack", "prev": "prevtrack", "mute": "volumemute", "stop": "stop", "volup": "volumeup", "voldown": "volumedown"}.get(cmd[6:])
-                if action: pyautogui.press(action)
-
-def tcp_control_1978():
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("0.0.0.0", TCP_PORT))
-    srv.listen(5)
-    while True:
-        conn, _ = srv.accept()
-        threading.Thread(target=handle_client, args=(conn,), daemon=True).start()
-
-if __name__ == "__main__":
-    print(f"[CYBERDECK SERVER] Listening on {HOST_IP} (UDP:2008, UDP:1980, TCP:{TCP_PORT})")
-    threading.Thread(target=udp_discovery_2008, daemon=True).start()
-    threading.Thread(target=udp_pointer_1980, daemon=True).start()
-    tcp_control_1978()
-`;
-
-  const flutterMainDart = `// CYBER-REMOTE // CYBERDECK 2077 — Single-File Flutter Client (main.dart)
-// Connects to ${wifiIp} across UDP:2008, UDP:1980, TCP:1978, and HTTP:1979
-import 'dart:io';
-import 'dart:convert';
-import 'package:flutter/material.dart';
-
-void main() => runApp(const CyberRemoteApp());
-
-class CyberRemoteApp extends StatelessWidget {
-  const CyberRemoteApp({super.key});
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'CYBER-REMOTE 2077',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark().copyWith(
-        scaffoldBackgroundColor: const Color(0xFF05080F),
-      ),
-      home: const CyberDeckHome(defaultIp: '${wifiIp}'),
+  const toggleScope = (scope: PermissionScope) => {
+    setSelectedScopes((prev) =>
+      prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope]
     );
-  }
-}
+  };
 
-class CyberDeckHome extends StatefulWidget {
-  final String defaultIp;
-  const CyberDeckHome({super.key, required this.defaultIp});
-  @override
-  State<CyberDeckHome> createState() => _CyberDeckHomeState();
-}
+  const handleCopy = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      setAuthMessage('Clipboard copy blocked by browser; select text manually.');
+    }
+  };
 
-class _CyberDeckHomeState extends State<CyberDeckHome> {
-  Socket? _tcp1978;
-  RawDatagramSocket? _udp1980;
-  late String _ip = widget.defaultIp;
+  const handleGenerateCode = async () => {
+    try {
+      const res = await fetch('/api/pairing/code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomId }),
+      });
+      const data = await res.json();
+      if (data.code) {
+        setPairingCode(data.code);
+        setCodeInput(data.code);
+        setAuthMessage(
+          `Single-use code & QR valid for ${Math.round((data.ttlSeconds || 300) / 60)} min.`
+        );
+      } else {
+        setAuthMessage(data.error || 'Could not generate pairing code.');
+      }
+    } catch {
+      setAuthMessage('Backend unreachable for pairing code.');
+    }
+  };
 
-  Future<void> _connect() async {
-    _udp1980 = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
-    _tcp1978 = await Socket.connect(_ip, 1978, timeout: const Duration(seconds: 2));
-  }
+  const handleApprovePairing = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = await fetch('/api/pairing/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roomId,
+          code: codeInput.trim(),
+          deviceName,
+          platform: isIOS ? 'iOS Safari' : 'Android / Web PWA',
+          scopes: selectedScopes,
+          ttlHours: unattendedConsent ? 72 : 24,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.token && data.device) {
+        onSessionApproved(data.token, data.device);
+        setPairingCode(null);
+        setQrDataUrl(null);
+        setCodeInput('');
+        setAuthMessage(`Paired "${data.device.name}" with scoped in-memory token.`);
+        onRefreshDevices();
+      } else {
+        setAuthMessage(data.error || 'Approval rejected.');
+      }
+    } catch {
+      setAuthMessage('Network error approving device.');
+    }
+  };
 
-  void _sendMove(double dx, double dy) {
-    _udp1980?.send(utf8.encode('m \${dx.toStringAsFixed(1)} \${dy.toStringAsFixed(1)}\\n'), InternetAddress(_ip), 1980);
-  }
-
-  void _sendTcp(String cmd) => _tcp1978?.write('$cmd\\n');
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            ListTile(
-              title: Text('CYBERDECK // \$_ip:1978', style: const TextStyle(color: Color(0xFF00F0FF))),
-              trailing: ElevatedButton(onPressed: _connect, child: const Text('LINK')),
-            ),
-            Expanded(
-              child: GestureDetector(
-                onPanUpdate: (d) => _sendMove(d.delta.dx, d.delta.dy),
-                onTap: () => _sendTcp('mos  1c'),
-                child: Container(
-                  margin: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0B1220),
-                    border: Border.all(color: const Color(0xFF00F0FF)),
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: const Center(child: Text('UDP 1980 TRACKPAD')),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-`;
-
-  const handleInstallApk = async () => {
+  const handleInstallPwa = async () => {
     if (isInstallable) {
       await install();
       return;
     }
-    setApkTriggered(true);
-    const twaConfig = {
-      packageId: 'io.github.cyberdeck.wifimouse',
-      host: window.location.host,
-      name: 'CYBERDECK 2077 — WiFi Mouse & Remote PC',
-      launcherName: 'CyberDeck',
-      display: 'standalone',
-      themeColor: '#05080F',
-      backgroundColor: '#05080F',
-      startUrl: `/?ip=${encodeURIComponent(wifiIp)}&port=${wifiPort}`,
-      ports: { udpDiscovery: 2008, udpPointer: 1980, tcpControl: 1978, httpStream: 1979 },
-    };
-    const blob = new Blob([JSON.stringify(twaConfig, null, 2)], {
-      type: 'application/json',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'CyberRemote-WiFiMouse-WebAPK.json';
-    a.click();
-    URL.revokeObjectURL(url);
+    setAuthMessage(
+      isIOS
+        ? 'iOS Safari: Tap Share -> Add to Home Screen.'
+        : 'Use your browser menu -> Install app to add CyberLink to your home screen.'
+    );
   };
 
-  const handleDownloadPythonServer = () => {
-    const blob = new Blob([pythonServerScript], { type: 'text/x-python' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'wifi_mouse_server.py';
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleDownloadFlutter = () => {
-    const blob = new Blob([flutterMainDart], { type: 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'main.dart';
-    a.click();
-    URL.revokeObjectURL(url);
-  };
+  const navConn = (navigator as Navigator & { connection?: { effectiveType?: string; downlink?: number } }).connection;
+  const networkOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+  const isLanTarget = isPrivateLanAddress(wifiIp);
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-labelledby="apk-modal-title"
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto"
+      aria-labelledby="pairing-modal-title"
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
     >
-      <div className="w-full max-w-xl bg-[#0B1220] border border-[#00F0FF] rounded-2xl p-5 space-y-4 my-8 shadow-[0_0_40px_rgba(0,240,255,0.2)]">
+      <div className="w-full max-w-2xl bg-[#0B111C] border border-[#00F0FF]/35 rounded-2xl p-4 sm:p-5 space-y-4 my-6">
+        {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 pb-3">
           <div>
-            <h2
-              id="apk-modal-title"
-              className="text-lg font-display font-bold text-white"
-            >
-              Install Cyberdeck APK & Multi-Port Protocol Setup
+            <h2 id="pairing-modal-title" className="text-lg font-display font-bold text-white">
+              Connection Wizard, QR Pairing & Diagnostics
             </h2>
             <p className="text-xs text-slate-400">
-              Necta WiFi Mouse v6.0.8 Architecture: UDP 2008 / UDP 1980 / TCP 1978 / HTTP 1979.
+              Room {roomId} · Target {wifiIp}:{wifiPort} · Auth required by default.
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close Setup Modal"
-            className="p-2 rounded-lg bg-[#05080F] hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+            className="p-2 rounded-lg bg-black/40 hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Section 1: Install Mobile App / Android WebAPK & Flutter Source */}
-        <div className="p-3.5 rounded-xl bg-[#05080F] border border-[#00F0FF]/40 space-y-2.5">
-          <div className="flex items-center justify-between gap-3 flex-wrap">
-            <div>
-              <div className="text-sm font-display font-bold text-[#00F0FF] flex items-center gap-1.5">
-                <Smartphone className="w-4 h-4" />
-                <span>1. Install Standalone Mobile APK / PWA</span>
-              </div>
-              <p className="text-xs text-slate-400 mt-0.5">
-                {isInstalled
-                  ? 'Running in standalone full-screen mode.'
-                  : isIOS
-                  ? 'iOS Safari: Tap Share -> Add to Home Screen.'
-                  : 'Install directly as an Android WebAPK or export Flutter main.dart.'}
-              </p>
+        {/* Auth Notice Banner */}
+        {authNotice && (
+          <div className="px-3 py-2 rounded-lg bg-[#F5A524]/15 border border-[#F5A524]/40 text-xs font-mono text-[#F5A524] flex items-center gap-2">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span>{authNotice}</span>
+          </div>
+        )}
+
+        {/* Modal Tabs */}
+        <div className="grid grid-cols-3 gap-1.5 bg-black/40 p-1 rounded-xl border border-slate-800 text-xs font-mono">
+          {(
+            [
+              { id: 'wizard', label: '1. Pair & QR', icon: QrCode },
+              { id: 'diagnostics', label: '2. Diagnostics', icon: Activity },
+              { id: 'install', label: '3. Win & Android', icon: Terminal },
+            ] as const
+          ).map((t) => {
+            const Icon = t.icon;
+            const active = activeTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setActiveTab(t.id)}
+                className={`py-2 px-2 rounded-lg flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                  active
+                    ? 'bg-[#00F0FF] text-[#05080F] font-bold'
+                    : 'text-slate-300 hover:bg-slate-800/70'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{t.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* TAB 1: WIZARD & QR PAIRING */}
+        {activeTab === 'wizard' && (
+          <div className="space-y-3.5">
+            {/* Step 1: 3 Connection Modes */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {(
+                diagnostics?.modes || [
+                  {
+                    id: 'local-lan' as const,
+                    label: 'Secure Local Network',
+                    available: false,
+                    configured: false,
+                    statusText: 'Checking...',
+                    detail: 'Private Wi-Fi bridge mode.',
+                  },
+                  {
+                    id: 'direct-p2p' as const,
+                    label: 'Direct Internet P2P',
+                    available: true,
+                    configured: true,
+                    statusText: 'Ready (STUN)',
+                    detail: 'Zero-config Google public STUN.',
+                  },
+                  {
+                    id: 'turn-relay' as const,
+                    label: 'Authenticated TURN',
+                    available: false,
+                    configured: false,
+                    statusText: 'Optional (Unset)',
+                    detail: 'Graceful degradation when unset.',
+                  },
+                ]
+              ).map((m) => {
+                const isSelected = selectedMode === m.id;
+                const ModeIcon = m.id === 'local-lan' ? Wifi : m.id === 'direct-p2p' ? Globe : ShieldCheck;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setSelectedMode(m.id)}
+                    className={`p-2.5 rounded-xl border text-left cursor-pointer transition-colors ${
+                      isSelected
+                        ? 'bg-[#00F0FF]/12 border-[#00F0FF]/70'
+                        : 'bg-black/35 border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <ModeIcon className={`w-3.5 h-3.5 ${m.available ? 'text-[#10B981]' : 'text-slate-400'}`} />
+                      <span
+                        className={`text-[10px] font-mono ${
+                          m.available ? 'text-[#10B981]' : 'text-[#F5A524]'
+                        }`}
+                      >
+                        {m.statusText}
+                      </span>
+                    </div>
+                    <div className="text-xs font-display font-bold text-white mt-1.5">
+                      {m.label}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                      {m.detail}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {!isInstalled && (
+
+            {/* Step 2 & 3: QR Code + Scoped Approval */}
+            <div className="p-3.5 rounded-xl bg-black/35 border border-slate-800 space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="text-sm font-display font-bold text-[#00F0FF] flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>QR & 6-Digit Ephemeral Pairing</span>
+                </div>
                 <button
                   type="button"
-                  onClick={handleInstallApk}
-                  className="px-3.5 py-2 rounded-xl bg-[#00F0FF] hover:bg-[#00F0FF]/90 text-[#05080F] font-display font-bold text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={handleGenerateCode}
+                  className="px-3 py-1.5 rounded-lg bg-[#00F0FF] text-[#05080F] font-display font-bold text-xs flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{isInstallable ? 'Install App' : 'Install / Get APK'}</span>
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>Generate Code & QR</span>
                 </button>
+              </div>
+
+              {pairingCode && (
+                <div className="flex flex-col sm:flex-row items-center gap-3 p-3 rounded-xl bg-[#05080F] border border-[#00F0FF]/40">
+                  {qrDataUrl && (
+                    <img
+                      src={qrDataUrl}
+                      alt="CyberLink Pairing QR Code"
+                      className="w-32 h-32 rounded-lg border border-slate-800 shrink-0"
+                    />
+                  )}
+                  <div className="space-y-1.5 text-center sm:text-left">
+                    <div className="text-xs text-slate-400">
+                      Scan with your phone camera or enter this one-time code:
+                    </div>
+                    <div className="font-mono text-2xl font-bold text-[#00F0FF] tracking-[0.28em]">
+                      {pairingCode}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500">
+                      QR uses URL fragment (#) so codes stay out of server logs.
+                    </div>
+                  </div>
+                </div>
               )}
-              <button
-                type="button"
-                onClick={handleDownloadFlutter}
-                className="px-3 py-2 rounded-xl bg-[#0B1220] hover:bg-slate-800 border border-[#FCEE0A]/50 text-[#FCEE0A] font-mono text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Code2 className="w-3.5 h-3.5" />
-                <span>Flutter .dart</span>
-              </button>
+
+              <form onSubmit={handleApprovePairing} className="space-y-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={deviceName}
+                    onChange={(e) => setDeviceName(e.target.value)}
+                    aria-label="Device name"
+                    placeholder="Device name (e.g. Samsung S24 Ultra)"
+                    className="h-9 px-3 rounded-lg bg-[#05080F] border border-slate-700 text-xs text-white"
+                  />
+                  <input
+                    type="text"
+                    value={codeInput}
+                    onChange={(e) => setCodeInput(e.target.value)}
+                    aria-label="6-digit pairing code"
+                    placeholder="6-digit pairing code"
+                    className="h-9 px-3 rounded-lg bg-[#05080F] border border-slate-700 text-xs font-mono text-white tabular-nums"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                  {ALL_SCOPES.map((scope) => {
+                    const checked = selectedScopes.includes(scope);
+                    return (
+                      <button
+                        key={scope}
+                        type="button"
+                        onClick={() => toggleScope(scope)}
+                        className={`px-2.5 py-1 rounded-md border cursor-pointer ${
+                          checked
+                            ? 'bg-[#00F0FF]/15 text-[#00F0FF] border-[#00F0FF]/50'
+                            : 'bg-[#05080F] text-slate-400 border-slate-800'
+                        }`}
+                      >
+                        {scope}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={unattendedConsent}
+                    onChange={(e) => setUnattendedConsent(e.target.checked)}
+                    className="accent-[#F5A524]"
+                  />
+                  <AlertTriangle className="w-3.5 h-3.5 text-[#F5A524] shrink-0" />
+                  <span>Explicit consent for extended 72h session (default 24h).</span>
+                </label>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="submit"
+                    className="px-3.5 py-2 rounded-lg bg-[#10B981] text-[#05080F] font-display font-bold text-xs cursor-pointer"
+                  >
+                    Approve & Pair Device
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onRevokeAll}
+                    className="px-3.5 py-2 rounded-lg bg-[#FF3366]/15 hover:bg-[#FF3366]/25 border border-[#FF3366]/40 text-[#FF3366] font-mono text-xs cursor-pointer"
+                  >
+                    End All Sessions
+                  </button>
+                </div>
+              </form>
+
+              {authMessage && <p className="text-xs font-mono text-[#00F0FF]">{authMessage}</p>}
+
+              {pairedDevices.length > 0 && (
+                <div className="space-y-1.5 pt-2 border-t border-slate-800">
+                  {pairedDevices.map((d) => (
+                    <div
+                      key={d.id}
+                      className="flex items-center justify-between gap-2 text-xs font-mono px-2.5 py-1.5 rounded-lg bg-[#05080F] border border-slate-800"
+                    >
+                      <div className="truncate">
+                        <span className={d.revoked ? 'text-slate-500 line-through' : 'text-white'}>
+                          {d.name}
+                        </span>
+                        <span className="text-slate-500 ml-2">{d.scopes.join(', ')}</span>
+                      </div>
+                      {!d.revoked ? (
+                        <button
+                          type="button"
+                          onClick={() => onRevokeDevice(d.id)}
+                          className="text-[#FF3366] hover:underline flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Revoke</span>
+                        </button>
+                      ) : (
+                        <span className="text-slate-500">Revoked</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Stream Quality Profile */}
+            <div className="p-3.5 rounded-xl bg-black/35 border border-slate-800 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="text-sm font-display font-bold text-white flex items-center gap-1.5">
+                  <Gauge className="w-4 h-4 text-[#F5A524]" />
+                  <span>Stream Quality Profile</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={isScreenSharing ? onStopScreenShare : onStartScreenShare}
+                  className="px-3 py-1.5 rounded-lg bg-[#F5A524] text-[#05080F] font-display font-bold text-xs flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Cast className="w-3.5 h-3.5" />
+                  <span>{isScreenSharing ? 'Stop Mirror' : 'Start Screen Share'}</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {STREAM_QUALITY_PROFILES.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => onChangeQualityProfile(p.id)}
+                    className={`p-2 rounded-lg border text-left cursor-pointer ${
+                      qualityProfile === p.id
+                        ? 'bg-[#00F0FF]/15 border-[#00F0FF] text-[#00F0FF]'
+                        : 'bg-[#05080F] border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    <div className="text-xs font-display font-bold">{p.label}</div>
+                    <div className="text-[10px] font-mono text-slate-400">
+                      {p.height}p · {p.frameRate}Hz
+                    </div>
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
+        )}
 
-          {apkTriggered && (
-            <div className="p-2 rounded-lg bg-[#0B1220] border border-[#FCEE0A]/40 text-xs text-slate-200 font-mono">
-              Android Chrome compiles a native WebAPK when you select <strong>Install app</strong> from the browser menu. WebAPK config downloaded.
-            </div>
-          )}
-        </div>
-
-        {/* Section 2: Active 4-Port Channel Map */}
-        <div className="p-3.5 rounded-xl bg-[#05080F] border border-slate-800 flex items-center justify-between gap-3 flex-wrap">
-          <div className="text-xs font-mono space-y-0.5">
-            <div className="text-[#00FF66] font-bold flex items-center gap-1.5">
-              <Wifi className="w-3.5 h-3.5" />
-              <span>TARGET HOST: {wifiIp} (TCP:{wifiPort} | UDP:1980 | UDP:2008 | HTTP:1979)</span>
-            </div>
-            <div className="text-slate-400">
-              Handshake Banner: <code className="text-[#FCEE0A]">system windows 10.0</code>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={isScreenSharing ? onStopScreenShare : onStartScreenShare}
-            className="px-3.5 py-2 rounded-xl bg-[#FCEE0A] text-[#05080F] font-display font-bold text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Cast className="w-3.5 h-3.5" />
-            <span>{isScreenSharing ? 'Stop Mirror' : 'Share PC Screen'}</span>
-          </button>
-        </div>
-
-        {/* Section 3: 4-Port Python PC Server Script */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-mono text-slate-300 flex items-center gap-1.5">
-              <Terminal className="w-3.5 h-3.5 text-[#00F0FF]" />
-              <span>3. Necta 4-Port PC Server (wifi_mouse_server.py)</span>
-            </span>
-            <div className="flex items-center gap-2 shrink-0">
+        {/* TAB 2: CONNECTION DIAGNOSTICS */}
+        {activeTab === 'diagnostics' && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-display font-bold text-white">
+                Automatic Network & Security Diagnostics
+              </div>
               <button
                 type="button"
-                onClick={() => {
-                  navigator.clipboard?.writeText(pythonServerScript);
-                  setCopiedScript(true);
-                  setTimeout(() => setCopiedScript(false), 2000);
-                }}
-                className="px-2.5 py-1 rounded bg-[#05080F] hover:bg-slate-800 border border-slate-700 text-xs font-mono text-slate-200 flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                onClick={runDiagnostics}
+                disabled={diagLoading}
+                className="px-3 py-1.5 rounded-lg bg-[#05080F] hover:bg-slate-800 border border-slate-700 text-xs font-mono text-[#00F0FF] flex items-center gap-1.5 cursor-pointer"
               >
-                {copiedScript ? <Check className="w-3.5 h-3.5 text-[#00FF66]" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedScript ? 'Copied' : 'Copy'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleDownloadPythonServer}
-                className="px-3 py-1 rounded bg-[#00F0FF]/15 hover:bg-[#00F0FF]/25 border border-[#00F0FF]/40 text-xs font-mono text-[#00F0FF] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Download PC Server</span>
+                <RefreshCw className={`w-3.5 h-3.5 ${diagLoading ? 'animate-spin' : ''}`} />
+                <span>Re-run</span>
               </button>
             </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs font-mono">
+              <div className="p-2.5 rounded-lg bg-black/40 border border-slate-800">
+                <div className="text-slate-500">Browser Network</div>
+                <div className={networkOnline ? 'text-[#10B981]' : 'text-[#FF3366]'}>
+                  {networkOnline ? 'Online' : 'Offline'}{' '}
+                  {navConn?.effectiveType ? `(${navConn.effectiveType})` : ''}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-black/40 border border-slate-800">
+                <div className="text-slate-500">WebSocket Relay</div>
+                <div className={wsConnected ? 'text-[#10B981]' : 'text-[#F5A524]'}>
+                  {wsConnected ? `Connected (${wsRttMs ?? '—'} ms)` : 'Disconnected'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-black/40 border border-slate-800">
+                <div className="text-slate-500">WebRTC P2P</div>
+                <div className={webrtcConnected ? 'text-[#10B981]' : 'text-[#00F0FF]'}>
+                  {webrtcConnected ? 'Peer Connected' : typeof RTCPeerConnection !== 'undefined' ? 'Ready (STUN)' : 'Unsupported'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-black/40 border border-slate-800">
+                <div className="text-slate-500">Pairing Auth</div>
+                <div className="text-[#10B981]">
+                  {diagnostics?.requirePairingAuth === false ? 'Optional' : 'Required (Default)'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-black/40 border border-slate-800">
+                <div className="text-slate-500">CORS Policy</div>
+                <div className="text-white">{diagnostics?.corsMode || 'same-origin'}</div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-black/40 border border-slate-800">
+                <div className="text-slate-500">Target Scope</div>
+                <div className="text-white">{isLanTarget ? 'Private LAN IP' : 'Non-LAN Host'}</div>
+              </div>
+            </div>
+
+            {diagnostics && (
+              <div className="space-y-2">
+                {diagnostics.modes.map((m) => (
+                  <div
+                    key={m.id}
+                    className="p-3 rounded-xl bg-[#05080F] border border-slate-800 flex items-start justify-between gap-3 text-xs"
+                  >
+                    <div>
+                      <div className="font-display font-bold text-white">{m.label}</div>
+                      <p className="text-slate-400 mt-0.5">{m.detail}</p>
+                    </div>
+                    <span
+                      className={`font-mono whitespace-nowrap ${
+                        m.available ? 'text-[#10B981]' : 'text-[#F5A524]'
+                      }`}
+                    >
+                      {m.statusText}
+                    </span>
+                  </div>
+                ))}
+                <div className="text-[11px] font-mono text-slate-500 px-1">
+                  ICE mode: {diagnostics.iceMode} · TURN TTL: {diagnostics.turnTtlSeconds}s ·
+                  LAN Bridge: {diagnostics.lanBridgeEnabled ? 'enabled' : 'disabled'} · Uptime:{' '}
+                  {diagnostics.uptimeSeconds}s
+                </div>
+              </div>
+            )}
           </div>
-          <pre className="p-3 rounded-xl bg-[#05080F] border border-slate-800 text-[11px] font-mono text-slate-300 overflow-x-auto max-h-32">
-            {pythonServerScript}
-          </pre>
-        </div>
+        )}
+
+        {/* TAB 3: WINDOWS COMPANION & ANDROID PACKAGING */}
+        {activeTab === 'install' && (
+          <div className="space-y-3">
+            <div className="p-3.5 rounded-xl bg-black/35 border border-slate-800 space-y-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="text-sm font-display font-bold text-white">
+                  Windows Companion Setup (Real Desktop Control)
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleCopy('win', WIN_INSTALL_CMD)}
+                  className="px-2.5 py-1 rounded-lg bg-[#05080F] border border-slate-700 text-xs font-mono text-[#00F0FF] flex items-center gap-1 cursor-pointer"
+                >
+                  {copiedKey === 'win' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedKey === 'win' ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+              <pre className="p-2.5 rounded-lg bg-[#05080F] border border-slate-800 text-[11px] font-mono text-[#00F0FF] overflow-x-auto">
+                {WIN_INSTALL_CMD}
+              </pre>
+              <p className="text-xs text-slate-400">
+                Creates <code className="text-slate-200">.venv-companion</code>, installs dependencies,
+                adds Private-only Windows Firewall rules (TCP 1978/1979, UDP 1980/2008), enables token
+                auth across TCP/UDP/HTTP, and writes{' '}
+                <code className="text-slate-200">start_cyberlink_companion.bat</code>.
+              </p>
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span className="text-[11px] text-slate-500">Manual cross-platform command:</span>
+                <button
+                  type="button"
+                  onClick={() => handleCopy('manual', WIN_MANUAL_CMD)}
+                  className="text-[11px] font-mono text-[#00F0FF] hover:underline cursor-pointer"
+                >
+                  {copiedKey === 'manual' ? 'Copied!' : 'Copy command'}
+                </button>
+              </div>
+              <pre className="p-2 rounded-lg bg-[#05080F] border border-slate-800 text-[10px] font-mono text-slate-300 overflow-x-auto">
+                {WIN_MANUAL_CMD}
+              </pre>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-black/35 border border-slate-800 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="text-sm font-display font-bold text-white flex items-center gap-1.5">
+                  <Smartphone className="w-4 h-4 text-[#10B981]" />
+                  <span>Android PWA (Ready) & Capacitor APK Build</span>
+                </div>
+                {!isInstalled && (
+                  <button
+                    type="button"
+                    onClick={handleInstallPwa}
+                    className="px-3 py-1.5 rounded-lg bg-[#00F0FF] text-[#05080F] font-display font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{isInstallable ? 'Install App' : 'Install PWA'}</span>
+                  </button>
+                )}
+              </div>
+              <p className="text-xs text-slate-400">
+                No prebuilt APK binary is shipped from the web container. Install the PWA immediately
+                above, or build a native APK locally using{' '}
+                <code className="text-[#00F0FF]">android/capacitor.config.json</code>:
+              </p>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => handleCopy('android', ANDROID_CAP_CMD)}
+                  className="text-[11px] font-mono text-[#00F0FF] hover:underline cursor-pointer"
+                >
+                  {copiedKey === 'android' ? 'Copied!' : 'Copy Capacitor build command'}
+                </button>
+              </div>
+              <pre className="p-2 rounded-lg bg-[#05080F] border border-slate-800 text-[10px] font-mono text-slate-300 overflow-x-auto">
+                {ANDROID_CAP_CMD}
+              </pre>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

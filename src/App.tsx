@@ -36,6 +36,17 @@ import {
   encodeSystemPowerCommand,
   ProtocolPacket,
 } from './utils/wifiMouseProtocol';
+import {
+  CustomMacroButton,
+  isPrivateLanAddress,
+  PairedDevice,
+  parsePairingHash,
+  selectAdaptiveProfile,
+  selectBestTransport,
+  StreamQualityProfile,
+  VisualMode,
+} from './utils/astraEngine';
+import { CyberLinkWebRtcClient, WebRtcLiveStats } from './utils/webrtcClient';
 import { cyberAudio } from './utils/cyberAudio';
 import {
   HostWorkstationViewport,
@@ -47,7 +58,12 @@ import { RemoteModeView } from './components/RemoteModeView';
 import { MediaDeckView } from './components/MediaDeckView';
 import { GamepadModeView } from './components/GamepadModeView';
 import { SystemPowerScannerView } from './components/SystemPowerScannerView';
+import {
+  CommandDeckTransferView,
+  ReceivedFileItem,
+} from './components/CommandDeckTransferView';
 import { PairDeviceModal } from './components/PairDeviceModal';
+import { Layers, ShieldCheck } from 'lucide-react';
 
 export type CyberDeckMode =
   | 'touch'
@@ -55,6 +71,7 @@ export type CyberDeckMode =
   | 'rdp'
   | 'media'
   | 'gamepad'
+  | 'deck'
   | 'system';
 
 export default function App() {
@@ -86,7 +103,49 @@ export default function App() {
   const [showPcMonitor, setShowPcMonitor] = useState<boolean>(true);
   const [pairModalOpen, setPairModalOpen] = useState<boolean>(false);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [wsRttMs, setWsRttMs] = useState<number | null>(null);
+  const [lanBridgeEnabled, setLanBridgeEnabled] = useState<boolean>(true);
   const [connectedClients, setConnectedClients] = useState<number>(1);
+  const [visualMode, setVisualMode] = useState<VisualMode>(() => {
+    try {
+      const saved = localStorage.getItem('cyberlink_visual_mode') as VisualMode | null;
+      if (saved === 'stealth' || saved === 'overdrive' || saved === 'ghost') return saved;
+    } catch {
+      // Fallback
+    }
+    return 'overdrive';
+  });
+  const [qualityProfile, setQualityProfile] =
+    useState<StreamQualityProfile['id']>('auto');
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const sessionTokenRef = useRef<string | null>(null);
+  const [initialPairCode, setInitialPairCode] = useState<string>('');
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [activeDeviceName, setActiveDeviceName] = useState<string | null>(null);
+  const [pairedDevices, setPairedDevices] = useState<PairedDevice[]>([]);
+
+  useEffect(() => {
+    sessionTokenRef.current = sessionToken;
+    if (sessionToken) setAuthNotice(null);
+  }, [sessionToken]);
+
+  useEffect(() => {
+    const parsed = parsePairingHash(window.location.hash);
+    if (parsed) {
+      setInitialPairCode(parsed.code);
+      setPairModalOpen(true);
+      try {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      } catch {
+        // Ignore history restrictions in sandboxed iframes
+      }
+    }
+  }, []);
+  const [syncedClipboard, setSyncedClipboard] = useState<string>('');
+  const [receivedFiles, setReceivedFiles] = useState<ReceivedFileItem[]>([]);
+  const [webrtcStats, setWebrtcStats] = useState<WebRtcLiveStats | null>(null);
+  const [webrtcConnected, setWebrtcConnected] = useState<boolean>(false);
+  const webrtcRef = useRef<CyberLinkWebRtcClient | null>(null);
   const [synthSoundEnabled, setSynthSoundEnabled] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('cyberdeck_sfx');
@@ -206,6 +265,7 @@ export default function App() {
         port,
         transport,
         rawPayload,
+        sessionToken: sessionTokenRef.current,
       });
     },
     [connectedIp, sendWsPacket]
@@ -235,10 +295,96 @@ export default function App() {
     }
   }, [recordProtocolFrame]);
 
-  // Connect to Real-Time WebSocket Server
+  // Sync visual mode to <html> attribute and localStorage
+  useEffect(() => {
+    document.documentElement.dataset.visualMode = visualMode;
+    try {
+      localStorage.setItem('cyberlink_visual_mode', visualMode);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [visualMode]);
+
+  // Fetch backend health / LAN bridge status & ICE config once
+  useEffect(() => {
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((d) => {
+        if (typeof d.lanBridgeEnabled === 'boolean') {
+          setLanBridgeEnabled(d.lanBridgeEnabled);
+        }
+      })
+      .catch(() => {
+        // Ignore offline check
+      });
+  }, []);
+
+  const refreshPairedDevices = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/pairing/devices?roomId=${encodeURIComponent(roomId)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.devices)) setPairedDevices(data.devices);
+    } catch {
+      // Ignore transient failure
+    }
+  }, [roomId]);
+
+  const handleRevokeAllSessions = useCallback(async () => {
+    try {
+      const res = await fetch('/api/pairing/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomId, revokeAll: true }),
+      });
+      const data = await res.json();
+      if (Array.isArray(data.devices)) setPairedDevices(data.devices);
+      setSessionToken(null);
+      setActiveDeviceName(null);
+    } catch {
+      // Ignore
+    }
+  }, [roomId]);
+
+  const handleRevokeDevice = useCallback(
+    async (deviceId: string) => {
+      try {
+        const res = await fetch('/api/pairing/revoke', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomId, deviceId }),
+        });
+        const data = await res.json();
+        if (Array.isArray(data.devices)) setPairedDevices(data.devices);
+      } catch {
+        // Ignore
+      }
+    },
+    [roomId]
+  );
+
+  // Connect to Real-Time WebSocket Server + WebRTC signaling + RTT ping/pong
   useEffect(() => {
     let reconnectTimer: number | null = null;
+    let pingTimer: number | null = null;
     let isUnmounted = false;
+
+    const rtcClient = new CyberLinkWebRtcClient({
+      onSignal: (signal) => {
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(
+            JSON.stringify({ ...signal, senderId: senderIdRef.current })
+          );
+        }
+      },
+      onStateChange: (state) => {
+        setWebrtcConnected(state === 'connected');
+      },
+      onStats: (stats) => {
+        setWebrtcStats(stats);
+      },
+    });
+    webrtcRef.current = rtcClient;
 
     const connect = () => {
       if (isUnmounted) return;
@@ -256,6 +402,13 @@ export default function App() {
             senderId: senderIdRef.current,
           })
         );
+        socket.send(JSON.stringify({ type: 'ping', clientTs: Date.now() }));
+        if (pingTimer) window.clearInterval(pingTimer);
+        pingTimer = window.setInterval(() => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'ping', clientTs: Date.now() }));
+          }
+        }, 5000);
       };
 
       socket.onmessage = (event) => {
@@ -263,7 +416,26 @@ export default function App() {
           const msg = JSON.parse(event.data);
           if (msg.senderId && msg.senderId === senderIdRef.current) return;
 
-          if (msg.type === 'room:init' && msg.state) {
+          if (msg.type === 'pong' && typeof msg.clientTs === 'number') {
+            setWsRttMs(Math.max(0, Date.now() - msg.clientTs));
+          } else if (
+            msg.type === 'rtc:offer' ||
+            msg.type === 'rtc:answer' ||
+            msg.type === 'rtc:ice-candidate'
+          ) {
+            rtcClient.handleSignal(msg).catch(() => {});
+          } else if (msg.type === 'clipboard:updated' && typeof msg.text === 'string') {
+            setSyncedClipboard(msg.text);
+          } else if (msg.type === 'file:received' && msg.file) {
+            setReceivedFiles((prev) => [msg.file, ...prev.slice(0, 9)]);
+          } else if (msg.type === 'pairing:updated' && Array.isArray(msg.devices)) {
+            setPairedDevices(msg.devices);
+          } else if (msg.type === 'session:revoked' && msg.scope === 'all') {
+            setSessionToken(null);
+            setActiveDeviceName(null);
+          } else if (msg.type === 'auth:denied') {
+            setAuthNotice(`Pairing required for ${String(msg.requiredScope || msg.action || 'control')}. Open Pair & Install.`);
+          } else if (msg.type === 'room:init' && msg.state) {
             setCursor(msg.state.cursor);
             if (msg.state.keyboard) {
               setTerminalLines(msg.state.keyboard.terminalLines || []);
@@ -306,6 +478,11 @@ export default function App() {
       socket.onclose = () => {
         if (isUnmounted) return;
         setWsConnected(false);
+        setWsRttMs(null);
+        if (pingTimer) {
+          window.clearInterval(pingTimer);
+          pingTimer = null;
+        }
         reconnectTimer = window.setTimeout(connect, 2000);
       };
     };
@@ -314,7 +491,10 @@ export default function App() {
 
     return () => {
       isUnmounted = true;
+      if (pingTimer) window.clearInterval(pingTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      rtcClient.close();
+      webrtcRef.current = null;
       if (wsRef.current) wsRef.current.close();
     };
   }, [roomId]);
@@ -401,6 +581,7 @@ export default function App() {
         targetIp: connectedIp,
         dx: rawDelta?.dx ?? 0,
         dy: rawDelta?.dy ?? 0,
+        sessionToken: sessionTokenRef.current,
       });
     },
     [connectedIp, sendWsPacket]
@@ -765,6 +946,7 @@ export default function App() {
           type: 'screen:frame',
           isScreenSharing: true,
           frameDataUrl,
+          sessionToken: sessionTokenRef.current,
         });
       }, 150);
 
@@ -794,8 +976,44 @@ export default function App() {
       type: 'screen:frame',
       isScreenSharing: false,
       frameDataUrl: null,
+      sessionToken: sessionTokenRef.current,
     });
   };
+
+  const handleExecuteMacro = (macro: CustomMacroButton) => {
+    if (macro.commandType === 'shortcut') handleExecuteShortcut(macro.payload);
+    else if (macro.commandType === 'text') handleSendTextStream(macro.payload);
+    else if (macro.commandType === 'media') {
+      handleMediaCommand(
+        macro.payload as 'play' | 'next' | 'prev' | 'mute' | 'stop' | 'volup' | 'voldown'
+      );
+    } else if (macro.commandType === 'browser') {
+      handleBrowserCommand(
+        macro.payload as 'back' | 'forward' | 'refresh' | 'home' | 'newtab' | 'closetab'
+      );
+    }
+  };
+
+  const handleStartWebRtcWithStream = () => {
+    const profile = selectAdaptiveProfile(
+      qualityProfile,
+      wsRttMs,
+      webrtcStats?.packetLossPct || 0
+    );
+    handleStartScreenShare();
+    if (screenStreamRef.current && webrtcRef.current) {
+      webrtcRef.current
+        .startHostBroadcast(screenStreamRef.current, profile.maxBitrateKbps)
+        .catch(() => {});
+    }
+  };
+
+  const transportInfo = selectBestTransport({
+    webrtcConnected,
+    lanBridgeEnabled,
+    wsConnected,
+    isPrivateLanIp: isPrivateLanAddress(connectedIp),
+  });
 
   const MODES: Array<{
     id: CyberDeckMode;
@@ -803,18 +1021,19 @@ export default function App() {
     shortLabel: string;
     icon: React.FC<{ className?: string }>;
   }> = [
-    { id: 'touch', label: '01. Trackpad', shortLabel: 'Touch', icon: MousePointer },
-    { id: 'keys', label: '02. Keyboard', shortLabel: 'Keys', icon: Keyboard },
-    { id: 'rdp', label: '03. Live RDP', shortLabel: 'RDP', icon: Monitor },
-    { id: 'media', label: '04. Media Deck', shortLabel: 'Media', icon: Music },
-    { id: 'gamepad', label: '05. Gamepad', shortLabel: 'Pad', icon: Gamepad2 },
-    { id: 'system', label: '06. Power & QR', shortLabel: 'System', icon: Power },
+    { id: 'touch', label: 'Trackpad', shortLabel: 'Touch', icon: MousePointer },
+    { id: 'keys', label: 'Keyboard', shortLabel: 'Keys', icon: Keyboard },
+    { id: 'rdp', label: 'Live RDP', shortLabel: 'RDP', icon: Monitor },
+    { id: 'media', label: 'Media', shortLabel: 'Media', icon: Music },
+    { id: 'gamepad', label: 'Gamepad', shortLabel: 'Pad', icon: Gamepad2 },
+    { id: 'deck', label: 'Deck', shortLabel: 'Deck', icon: Layers },
+    { id: 'system', label: 'Power & QR', shortLabel: 'System', icon: Power },
   ];
 
   return (
-    <div className="min-h-screen bg-[#05080F] text-[#E2F1FF] flex flex-col justify-between pb-16 lg:pb-0 cyber-scanlines">
+    <div className="min-h-screen obsidian-shell obsidian-atmosphere flex flex-col justify-between pb-16 lg:pb-0">
       {/* Strict 3-Zone Top Navigation Bar */}
-      <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 bg-[#05080F]/95 backdrop-blur-md border-b border-[#00F0FF]/30 flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 bg-[#05080F]/92 backdrop-blur-md border-b border-slate-800/80 flex items-center justify-between gap-8">
         {/* Zone 1: Single text element wordmark */}
         <a
           href="#top"
@@ -824,7 +1043,7 @@ export default function App() {
           }}
           className="text-lg sm:text-xl font-display font-bold tracking-wider text-[#00F0FF] whitespace-nowrap shrink-0"
         >
-          CYBERDECK 2077
+          CYBERLINK
         </a>
 
         {/* Zone 2: 4 concise single-line navigation links */}
@@ -848,7 +1067,7 @@ export default function App() {
             onClick={() => setActiveMode('rdp')}
             className={`hover:text-[#00F0FF] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeMode === 'rdp'
-                ? 'text-[#FCEE0A] underline underline-offset-8 decoration-[#FCEE0A]'
+                ? 'text-[#00F0FF] underline underline-offset-8 decoration-[#00F0FF]'
                 : ''
             }`}
           >
@@ -856,21 +1075,21 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveMode('gamepad')}
+            onClick={() => setActiveMode('deck')}
             className={`hover:text-[#00F0FF] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              activeMode === 'gamepad'
-                ? 'text-[#00FF66] underline underline-offset-8 decoration-[#00FF66]'
+              activeMode === 'deck'
+                ? 'text-[#00F0FF] underline underline-offset-8 decoration-[#00F0FF]'
                 : ''
             }`}
           >
-            Gamepad
+            Deck & Sync
           </button>
           <button
             type="button"
             onClick={() => setActiveMode('system')}
             className={`hover:text-[#00F0FF] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeMode === 'system'
-                ? 'text-[#FF0055] underline underline-offset-8 decoration-[#FF0055]'
+                ? 'text-[#FF3366] underline underline-offset-8 decoration-[#FF3366]'
                 : ''
             }`}
           >
@@ -885,8 +1104,12 @@ export default function App() {
             onClick={() => setPairModalOpen(true)}
             className="px-4 py-2 text-xs font-display font-bold text-[#05080F] bg-[#00F0FF] hover:bg-[#00F0FF]/90 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>Install APK</span>
+            {sessionToken ? (
+              <ShieldCheck className="w-3.5 h-3.5" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            <span>{sessionToken ? 'Paired' : 'Pair & Install'}</span>
           </button>
         </div>
       </header>
@@ -905,9 +1128,24 @@ export default function App() {
             >
               <label
                 htmlFor="wifi-ip-input"
-                className="text-xs font-mono text-[#00F0FF] flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="text-xs font-mono text-[#00F0FF] flex items-center gap-2 whitespace-nowrap shrink-0"
               >
-                <Wifi className="w-4 h-4" />
+                <span
+                  className="relative inline-flex items-center justify-center w-5 h-5"
+                  aria-hidden="true"
+                >
+                  {(wsConnected || webrtcConnected) && (
+                    <>
+                      <span className="wifi-radar-ring" />
+                      <span className="wifi-radar-ring wifi-radar-ring-delayed" />
+                    </>
+                  )}
+                  <Wifi
+                    className={`relative w-4 h-4 transition-colors ${
+                      wsConnected || webrtcConnected ? 'text-[#10B981]' : 'text-[#00F0FF]'
+                    }`}
+                  />
+                </span>
                 <span>SERVER IP:</span>
               </label>
 
@@ -1006,12 +1244,12 @@ export default function App() {
           )}
         </section>
 
-        {/* 6-Mode Cyberdeck Navigation Strip */}
-        <div className="flex items-center justify-between gap-2">
+        {/* 7-Mode CyberLink Navigation Strip + Project Obsidian Visual Mode Switcher */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div
             role="tablist"
-            aria-label="Cyberdeck Operating Modes"
-            className="w-full lg:w-auto grid grid-cols-3 sm:grid-cols-6 gap-1.5 bg-[#0B1220] p-1.5 rounded-xl border border-slate-800"
+            aria-label="CyberLink Operating Modes"
+            className="w-full lg:w-auto grid grid-cols-4 sm:grid-cols-7 gap-1 obsidian-surface p-1 rounded-xl border"
           >
             {MODES.map((m) => {
               const Icon = m.icon;
@@ -1026,10 +1264,10 @@ export default function App() {
                     cyberAudio.playModeSwitchSweep();
                     setActiveMode(m.id);
                   }}
-                  className={`min-h-[40px] px-3 py-1.5 rounded-lg font-display font-bold text-xs flex items-center justify-center gap-1.5 transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`min-h-[40px] px-2.5 py-1.5 rounded-lg font-display font-bold text-xs flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
-                      ? 'bg-[#00F0FF] text-[#05080F] shadow-[0_0_15px_rgba(0,240,255,0.25)]'
-                      : 'text-slate-300 hover:text-white hover:bg-[#05080F]/60'
+                      ? 'bg-[#00F0FF] text-[#05080F]'
+                      : 'text-slate-300 hover:text-white hover:bg-black/40'
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5 shrink-0" />
@@ -1039,14 +1277,37 @@ export default function App() {
             })}
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowPcMonitor((prev) => !prev)}
-            className="hidden lg:flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#0B1220] hover:bg-slate-900 border border-slate-800 text-xs font-mono text-slate-300 cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Columns className="w-3.5 h-3.5 text-[#00F0FF]" />
-            <span>{showPcMonitor ? 'Hide PC Monitor' : 'Show PC Monitor'}</span>
-          </button>
+          <div className="flex items-center gap-2 ml-auto">
+            <div
+              role="group"
+              aria-label="Visual Mode"
+              className="flex items-center obsidian-surface border rounded-xl p-1 gap-0.5 text-[11px] font-mono"
+            >
+              {(['stealth', 'overdrive', 'ghost'] as const).map((vm) => (
+                <button
+                  key={vm}
+                  type="button"
+                  onClick={() => setVisualMode(vm)}
+                  className={`px-2.5 py-1 rounded-lg uppercase cursor-pointer whitespace-nowrap transition-colors ${
+                    visualMode === vm
+                      ? 'bg-slate-200 text-[#05080F] font-bold'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {vm}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowPcMonitor((prev) => !prev)}
+              className="hidden lg:flex items-center gap-1.5 px-3 py-2 rounded-xl obsidian-surface hover:bg-slate-900 border text-xs font-mono text-slate-300 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Columns className="w-3.5 h-3.5 text-[#00F0FF]" />
+              <span>{showPcMonitor ? 'Hide Monitor' : 'Show Monitor'}</span>
+            </button>
+          </div>
         </div>
 
         {/* Main Workspace Grid */}
@@ -1141,6 +1402,35 @@ export default function App() {
               />
             )}
 
+            {activeMode === 'deck' && (
+              <CommandDeckTransferView
+                wsRttMs={wsRttMs}
+                transportLabel={transportInfo.label}
+                webrtcStats={webrtcStats}
+                syncedClipboard={syncedClipboard}
+                receivedFiles={receivedFiles}
+                onPushClipboard={(text) => {
+                  setSyncedClipboard(text);
+                  sendWsPacket({
+                    type: 'clipboard:sync',
+                    text,
+                    sessionToken,
+                  });
+                }}
+                onSendFile={(file) => {
+                  sendWsPacket({
+                    type: 'file:transfer',
+                    name: file.name,
+                    mimeType: file.mimeType,
+                    dataBase64: file.dataBase64,
+                    senderName: activeDeviceName || 'CyberLink Web',
+                    sessionToken,
+                  });
+                }}
+                onExecuteMacro={handleExecuteMacro}
+              />
+            )}
+
             {activeMode === 'system' && (
               <SystemPowerScannerView
                 onPowerCommand={handlePowerCommand}
@@ -1150,23 +1440,33 @@ export default function App() {
               />
             )}
 
-            {/* Live Necta classes4.dex Protocol Telemetry Strip */}
-            <div className="pt-2 border-t border-slate-800/90 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+            {/* Real Transport, Measured RTT & Wire Protocol Strip */}
+            <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
               <div className="flex items-center gap-2 text-slate-400">
-                <span className="text-[#00FF66]">
-                  {wsConnected ? 'SYS.LINK: ACTIVE' : 'SYS.LINK: LOCAL'}
+                <span className={wsConnected ? 'text-[#10B981]' : 'text-[#F5A524]'}>
+                  {transportInfo.label}
                 </span>
                 <span>·</span>
-                <span className="text-[#00F0FF]">
+                <span className="text-slate-300 tabular-nums">
+                  {wsRttMs !== null ? `${wsRttMs} ms RTT` : 'RTT —'}
+                </span>
+                <span>·</span>
+                <span className="text-[#00F0FF] tabular-nums">
                   {connectedIp}:{connectedPort}
                 </span>
+                {activeDeviceName && (
+                  <>
+                    <span>·</span>
+                    <span className="text-[#10B981]">Authorized: {activeDeviceName}</span>
+                  </>
+                )}
               </div>
               {packetLog[0] && (
                 <div
                   data-testid="protocol-packet-readout"
                   className="flex items-center gap-2 text-xs font-mono tabular-nums truncate max-w-full"
                 >
-                  <span className="text-[#FCEE0A]">
+                  <span className="text-[#F5A524]">
                     [{packetLog[0].transport}:{packetLog[0].port}]
                   </span>
                   <code className="text-[#00F0FF] font-bold">
@@ -1186,7 +1486,11 @@ export default function App() {
               <div className="flex items-center justify-between">
                 <div className="text-xs font-mono text-slate-300 flex items-center gap-1.5">
                   <Monitor className="w-3.5 h-3.5 text-[#FCEE0A]" />
-                  <span>HOST RIG · {connectedIp} (1920×1080)</span>
+                  <span>
+                    {desktop.isScreenSharing
+                      ? `LIVE SCREEN MIRROR · ${connectedIp}`
+                      : `PREVIEW HOST · ${connectedIp} (Demo)`}
+                  </span>
                 </div>
                 <button
                   type="button"
@@ -1223,7 +1527,7 @@ export default function App() {
               {/* Multi-Port Protocol Frame Inspector */}
               <div className="bg-[#05080F] border border-slate-800 rounded-xl p-2.5 space-y-1.5">
                 <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
-                  <span>CLASSES4.DEX WIRE PROTOCOL INSPECTOR</span>
+                  <span>WIRE PROTOCOL FRAME INSPECTOR</span>
                   <span className="text-[#00FF66]">UDP:2008/1980 · TCP:1978 · HTTP:1979</span>
                 </div>
                 <div className="space-y-1 max-h-24 overflow-y-auto font-mono text-[11px] tabular-nums">
@@ -1250,10 +1554,10 @@ export default function App() {
         </div>
       </main>
 
-      {/* Mobile Fixed Bottom 6-Mode Navigation Bar */}
+      {/* Mobile Fixed Bottom Navigation Bar (Safe Area Aware) */}
       <nav
         aria-label="Mobile Controller Mode Navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#05080F]/95 backdrop-blur-md border-t border-[#00F0FF]/30 grid grid-cols-6 items-center px-1"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 min-h-14 pb-safe bg-[#05080F]/95 backdrop-blur-md border-t border-slate-800 grid grid-cols-7 items-center px-0.5"
       >
         {MODES.map((m) => {
           const Icon = m.icon;
@@ -1271,22 +1575,42 @@ export default function App() {
               }`}
             >
               <Icon className="w-4 h-4" />
-              <span className="text-[10px] font-mono mt-0.5">{m.shortLabel}</span>
+              <span className="text-[9px] font-mono mt-0.5">{m.shortLabel}</span>
             </button>
           );
         })}
       </nav>
 
-      {/* Install APK, Flutter Export & 4-Port PC Server Modal */}
+      {/* Pairing, Authorization, Stream Quality & PWA Setup Modal */}
       <PairDeviceModal
         isOpen={pairModalOpen}
         onClose={() => setPairModalOpen(false)}
+        roomId={roomId}
         wifiIp={connectedIp}
         wifiPort={connectedPort}
         connectedClients={connectedClients}
+        wsRttMs={wsRttMs}
+        wsConnected={wsConnected}
+        webrtcConnected={webrtcConnected}
+        initialPairCode={initialPairCode}
+        authNotice={authNotice}
         isScreenSharing={desktop.isScreenSharing}
-        onStartScreenShare={handleStartScreenShare}
-        onStopScreenShare={handleStopScreenShare}
+        onStartScreenShare={handleStartWebRtcWithStream}
+        onStopScreenShare={() => {
+          webrtcRef.current?.close();
+          handleStopScreenShare();
+        }}
+        qualityProfile={qualityProfile}
+        onChangeQualityProfile={setQualityProfile}
+        pairedDevices={pairedDevices}
+        onRefreshDevices={refreshPairedDevices}
+        onSessionApproved={(token, device) => {
+          setSessionToken(token);
+          setActiveDeviceName(device.name);
+          setInitialPairCode('');
+        }}
+        onRevokeAll={handleRevokeAllSessions}
+        onRevokeDevice={handleRevokeDevice}
       />
     </div>
   );

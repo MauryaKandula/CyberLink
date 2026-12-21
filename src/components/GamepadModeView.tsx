@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
   ArrowDown,
@@ -13,12 +13,66 @@ interface GamepadModeViewProps {
   onGamepadKey: (keyToken: string, label: string) => void;
 }
 
+const PHYSICAL_BUTTON_MAP: Array<{ index: number; token: string; label: string }> = [
+  { index: 0, token: 'SPACE', label: 'PAD A' },
+  { index: 1, token: 'D', label: 'PAD B' },
+  { index: 2, token: 'A', label: 'PAD X' },
+  { index: 3, token: 'W', label: 'PAD Y' },
+  { index: 4, token: 'E', label: 'PAD L1' },
+  { index: 5, token: 'R', label: 'PAD R1' },
+  { index: 6, token: 'Q', label: 'PAD L2' },
+  { index: 7, token: 'F', label: 'PAD R2' },
+  { index: 8, token: 'ESC', label: 'SELECT' },
+  { index: 9, token: 'RTN', label: 'START' },
+  { index: 12, token: 'UP', label: 'PAD UP' },
+  { index: 13, token: 'DOWN', label: 'PAD DOWN' },
+  { index: 14, token: 'LEFT', label: 'PAD LEFT' },
+  { index: 15, token: 'RIGHT', label: 'PAD RIGHT' },
+];
+
 export const GamepadModeView: React.FC<GamepadModeViewProps> = ({
   onGamepadKey,
 }) => {
   const [gyroSteering, setGyroSteering] = useState(false);
   const [steeringAngle, setSteeringAngle] = useState(0);
   const [lastButton, setLastButton] = useState('READY');
+  const [physicalPadName, setPhysicalPadName] = useState<string | null>(null);
+  const pressedRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    const onConnect = (e: GamepadEvent) => setPhysicalPadName(e.gamepad.id);
+    const onDisconnect = () => setPhysicalPadName(null);
+    window.addEventListener('gamepadconnected', onConnect);
+    window.addEventListener('gamepaddisconnected', onDisconnect);
+
+    let raf = 0;
+    const poll = () => {
+      const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+      const active = pads.find((p): p is Gamepad => Boolean(p && p.connected));
+      if (active) {
+        if (!physicalPadName) setPhysicalPadName(active.id);
+        for (const map of PHYSICAL_BUTTON_MAP) {
+          const isDown = Boolean(active.buttons[map.index]?.pressed);
+          const wasDown = pressedRef.current.has(map.index);
+          if (isDown && !wasDown) {
+            pressedRef.current.add(map.index);
+            setLastButton(map.label);
+            onGamepadKey(map.token, map.label);
+          } else if (!isDown && wasDown) {
+            pressedRef.current.delete(map.index);
+          }
+        }
+      }
+      raf = requestAnimationFrame(poll);
+    };
+    raf = requestAnimationFrame(poll);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('gamepadconnected', onConnect);
+      window.removeEventListener('gamepaddisconnected', onDisconnect);
+    };
+  }, [onGamepadKey, physicalPadName]);
 
   const pressPad = (keyToken: string, label: string) => {
     cyberAudio.playClickChirp('key');
@@ -29,8 +83,15 @@ export const GamepadModeView: React.FC<GamepadModeViewProps> = ({
   return (
     <div
       data-testid="gamepad-mode-view"
-      className="bg-[#0B1220] border border-[#00F0FF]/35 rounded-xl p-4 space-y-4"
+      className="obsidian-surface border border-[#00F0FF]/25 rounded-xl p-4 space-y-4"
     >
+      <div className="flex items-center justify-between text-xs font-mono text-slate-400">
+        <span>
+          {physicalPadName
+            ? `Controller connected: ${physicalPadName.slice(0, 40)}`
+            : 'Virtual gamepad ready · Plug in USB/Bluetooth controller for physical input'}
+        </span>
+      </div>
       {/* Top Shoulder Bumpers & Analog Triggers (L2, L1, Gyro Steering, R1, R2) */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 items-center">
         <button

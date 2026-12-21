@@ -244,7 +244,7 @@ export const HostWorkstationViewport: React.FC<HostWorkstationViewportProps> = (
               <div className="flex items-center gap-2 text-[#00F0FF]">
                 <Monitor className="w-3.5 h-3.5 shrink-0" />
                 <span className="font-semibold tracking-wider whitespace-nowrap">
-                  NIGHTCITY_OS v9.4
+                  PREVIEW_HOST (DEMO)
                 </span>
                 <span className="text-slate-500 hidden sm:inline">·</span>
                 <span className="text-slate-400 hidden sm:inline whitespace-nowrap">
@@ -555,22 +555,22 @@ export const HostWorkstationViewport: React.FC<HostWorkstationViewportProps> = (
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-slate-400">
                       <span className="flex items-center gap-1">
-                        <Cpu className="w-3 h-3 text-[#00F0FF]" /> CPU CORE
+                        <Cpu className="w-3 h-3 text-[#00F0FF]" /> VIEWPORT
                       </span>
-                      <span className="text-[#00F0FF]">24.8%</span>
+                      <span className="text-[#00F0FF]">
+                        {desktop.isScreenSharing ? 'LIVE' : 'DEMO'}
+                      </span>
                     </div>
-                    <div className="w-full h-1.5 bg-slate-900 rounded overflow-hidden">
-                      <div className="h-full w-1/4 bg-[#00F0FF]" />
-                    </div>
-
                     <div className="flex items-center justify-between text-slate-400 pt-1">
                       <span className="flex items-center gap-1">
-                        <HardDrive className="w-3 h-3 text-[#FCEE0A]" /> VRAM
+                        <HardDrive className="w-3 h-3 text-[#FCEE0A]" /> MODE
                       </span>
-                      <span className="text-[#FCEE0A]">6.4 / 16 GB</span>
+                      <span className="text-[#FCEE0A] uppercase">
+                        {desktop.activeApp}
+                      </span>
                     </div>
-                    <div className="w-full h-1.5 bg-slate-900 rounded overflow-hidden">
-                      <div className="h-full w-2/5 bg-[#FCEE0A]" />
+                    <div className="text-[8px] text-slate-500 pt-0.5 leading-tight">
+                      Live host metrics appear in Deck &amp; Sync.
                     </div>
                   </div>
 

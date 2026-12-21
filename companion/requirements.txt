@@ -1,0 +1,6 @@
+pyautogui>=0.9.54
+# Optional: real CPU/RAM telemetry
+psutil>=5.9.8
+# Optional: MJPEG fallback screen streaming (--enable-screen)
+mss>=9.0.1
+pillow>=10.3.0
