@@ -100,14 +100,16 @@ export interface SignalingServerOptions {
   store: IHostStore;
   approver: OwnerApprover;
   webRoot?: string | null;
-  iceServers?: Array<{ urls: string[] }>;
+  iceServers?: Array<{ urls: string[]; username?: string; credential?: string }>;
+  getIceServers?: () => Array<{ urls: string[]; username?: string; credential?: string }>;
 }
 
 export class SignalingCore extends EventEmitter {
   private readonly store: IHostStore;
   private readonly approver: OwnerApprover;
   private readonly webRoot: string | null;
-  private readonly iceServers: Array<{ urls: string[] }>;
+  private readonly iceServers: Array<{ urls: string[]; username?: string; credential?: string }>;
+  private readonly getIceServers?: () => Array<{ urls: string[]; username?: string; credential?: string }>;
 
   private httpServer: http.Server | null = null;
   private wss: WebSocketServer | null = null;
@@ -133,6 +135,7 @@ export class SignalingCore extends EventEmitter {
     this.iceServers = opts.iceServers ?? [
       { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
     ];
+    this.getIceServers = opts.getIceServers;
   }
 
   get port(): number {
@@ -307,7 +310,7 @@ export class SignalingCore extends EventEmitter {
         'Cache-Control': 'no-store',
         'Access-Control-Allow-Origin': '*',
       });
-      res.end(JSON.stringify({ iceServers: this.iceServers }));
+      res.end(JSON.stringify({ iceServers: this.getIceServers ? this.getIceServers() : this.iceServers }));
       return;
     }
 

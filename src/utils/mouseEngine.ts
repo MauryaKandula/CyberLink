@@ -89,6 +89,16 @@ export function formatPairCode(raw: string): string {
 export function normalizeHostSignalUrl(input: string, defaultPort: number = 47800): string {
   const trimmed = input.trim();
   if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+      if (!u.pathname || u.pathname === '/') u.pathname = '/signal';
+      return u.toString();
+    } catch {
+      return '';
+    }
+  }
   if (/^wss?:\/\//i.test(trimmed)) {
     try {
       const u = new URL(trimmed);

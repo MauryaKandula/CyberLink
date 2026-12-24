@@ -164,6 +164,14 @@ export default function App() {
     [refreshHosts]
   );
 
+  const handleUpdateRelay = useCallback(
+    async (host: SavedHost, relayUrl: string) => {
+      await hostStore.save({ ...host, relayUrl: relayUrl || undefined });
+      await refreshHosts();
+    },
+    [refreshHosts]
+  );
+
   if (screen === 'onboarding') {
     return (
       <OnboardingView
@@ -254,6 +262,7 @@ export default function App() {
       hosts={hosts}
       loading={hostsLoading}
       onConnect={startSession}
+      onUpdateRelay={handleUpdateRelay}
       onRemove={handleRemoveHost}
       onOpenPair={() => {
         setInitialPairLink(null);

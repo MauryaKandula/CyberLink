@@ -22,6 +22,9 @@ export function PairView({ initialPairLink, onPaired, onCancel }: PairViewProps)
     initialPairLink?.pairCode ? formatPairCode(initialPairLink.pairCode) : ''
   );
   const [linkPaste, setLinkPaste] = useState('');
+  const [pastedRelay, setPastedRelay] = useState<{ relayUrl?: string; hostId?: string } | null>(
+    initialPairLink?.relayUrl ? { relayUrl: initialPairLink.relayUrl, hostId: initialPairLink.hostId } : null
+  );
   const [pairing, setPairing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -170,6 +173,7 @@ export function PairView({ initialPairLink, onPaired, onCancel }: PairViewProps)
     if (parsed) {
       setHostInput(parsed.url);
       setCodeInput(formatPairCode(parsed.pairCode));
+      setPastedRelay(parsed.relayUrl ? { relayUrl: parsed.relayUrl, hostId: parsed.hostId } : null);
       setError(null);
     }
   };
@@ -187,7 +191,12 @@ export function PairView({ initialPairLink, onPaired, onCancel }: PairViewProps)
       setError('Enter the host PC IP address or signaling URL.');
       return;
     }
-    runPair({ url, pairCode: cleanCode });
+    runPair({
+      url,
+      pairCode: cleanCode,
+      ...(pastedRelay?.relayUrl ? { relayUrl: pastedRelay.relayUrl } : {}),
+      ...(pastedRelay?.hostId ? { hostId: pastedRelay.hostId } : {}),
+    });
   };
 
   return (

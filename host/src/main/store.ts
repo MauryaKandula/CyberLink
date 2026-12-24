@@ -29,6 +29,9 @@ export function defaultSettings(homedir = os.homedir()): HostSettings {
   return {
     port: DEFAULT_HOST_PORT,
     relayUrl: '',
+    turnUrl: '',
+    turnUsername: '',
+    turnCredential: '',
     allowUnattended: false,
     powerActions: {
       lock: false,
@@ -207,6 +210,9 @@ export class FileHostStore implements IHostStore {
       next.port = this.data.settings.port;
     }
     next.relayUrl = (next.relayUrl ?? '').trim();
+    next.turnUrl = (next.turnUrl ?? '').trim();
+    next.turnUsername = (next.turnUsername ?? '').trim();
+    next.turnCredential = (next.turnCredential ?? '').trim();
     this.data.settings = next;
     this.save();
     return this.getSettings();

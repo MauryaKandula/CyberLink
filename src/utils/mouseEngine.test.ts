@@ -41,8 +41,11 @@ test('formatPairCode formats 16-char code with dashes', () => {
   assert.equal(formatPairCode('ab-cd 12'), 'ABCD-12');
 });
 
-test('normalizeHostSignalUrl normalizes bare IP, host:port, and ws:// URLs', () => {
+test('normalizeHostSignalUrl normalizes bare IP, host:port, ws://, wss://, and https:// URLs', () => {
   assert.equal(normalizeHostSignalUrl('192.168.1.20'), 'ws://192.168.1.20:47800/signal');
   assert.equal(normalizeHostSignalUrl('192.168.1.20:48000'), 'ws://192.168.1.20:48000/signal');
   assert.equal(normalizeHostSignalUrl('wss://pc.local:47800/signal'), 'wss://pc.local:47800/signal');
+  assert.equal(normalizeHostSignalUrl('wss://example.trycloudflare.com:443/signal'), 'wss://example.trycloudflare.com/signal');
+  assert.equal(normalizeHostSignalUrl('https://example.trycloudflare.com'), 'wss://example.trycloudflare.com/signal');
+  assert.equal(normalizeHostSignalUrl('http://192.168.1.15:47800'), 'ws://192.168.1.15:47800/signal');
 });

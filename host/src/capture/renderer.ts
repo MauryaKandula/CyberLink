@@ -8,7 +8,7 @@ interface CaptureStartPayload {
   audio: boolean;
   maxWidth?: number;
   maxHeight?: number;
-  iceServers: Array<{ urls: string[] }>;
+  iceServers: Array<{ urls: string[]; username?: string; credential?: string }>;
 }
 
 interface CaptureBridge {

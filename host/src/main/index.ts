@@ -56,6 +56,20 @@ app.setAppUserModelId('dev.cyberlink.host');
 
 const ICE_SERVERS = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
 
+function buildIceServers(settings: HostSettings): Array<{ urls: string[]; username?: string; credential?: string }> {
+  const servers: Array<{ urls: string[]; username?: string; credential?: string }> = [...ICE_SERVERS];
+  const turnUrl = (settings.turnUrl ?? '').trim();
+  if (turnUrl) {
+    const entry: { urls: string[]; username?: string; credential?: string } = { urls: [turnUrl] };
+    const u = (settings.turnUsername ?? '').trim();
+    const c = (settings.turnCredential ?? '').trim();
+    if (u) entry.username = u;
+    if (c) entry.credential = c;
+    servers.push(entry);
+  }
+  return servers;
+}
+
 // 16x16 cyan dot PNG fallback for Tray if icon file is missing
 const FALLBACK_TRAY_DATAURL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAWUlEQVR4nGNgGAWjgLSAkZHxP9R8RkZGqBpwACMWIcgGkA0gGzAKBg0gW4AYyMbGxsjIyMjAwMDQ0NDwH6qGjo6O8T9UDR0dHSNYDR0dHSNYDV0dHSOYMQAALj4T8g6T7QAAAABJRU5ErkJggg==';
@@ -155,6 +169,7 @@ async function main(): Promise<void> {
     approver,
     webRoot: resolveWebRoot(),
     iceServers: ICE_SERVERS,
+    getIceServers: () => buildIceServers(store.getSettings()),
   });
 
   const relay = new RelayClient(signaling, () => store.getIdentity());
@@ -412,7 +427,7 @@ async function main(): Promise<void> {
         audio: wantAudio,
         maxWidth: body.maxWidth,
         maxHeight: body.maxHeight,
-        iceServers: ICE_SERVERS,
+        iceServers: buildIceServers(store.getSettings()),
       };
       if (cap.webContents.isLoading()) {
         cap.webContents.once('did-finish-load', () => cap.webContents.send('capture:start', startPayload));

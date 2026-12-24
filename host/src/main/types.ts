@@ -1,8 +1,17 @@
 import type { Permission, PowerAction, StreamProfileId } from '../../../shared/protocol';
 
+export interface IceServerConfig {
+  urls: string[];
+  username?: string;
+  credential?: string;
+}
+
 export interface HostSettings {
   port: number;
   relayUrl: string;
+  turnUrl?: string;
+  turnUsername?: string;
+  turnCredential?: string;
   allowUnattended: boolean;
   powerActions: Record<PowerAction, boolean>;
   allowFiles: boolean;

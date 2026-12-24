@@ -272,6 +272,9 @@ function renderSettings(snap: HostSnapshot): void {
   const activeId = document.activeElement?.id;
   if (activeId !== 'setPort') (document.getElementById('setPort') as HTMLInputElement).value = String(s.port);
   if (activeId !== 'setRelayUrl') (document.getElementById('setRelayUrl') as HTMLInputElement).value = s.relayUrl;
+  if (activeId !== 'setTurnUrl') (document.getElementById('setTurnUrl') as HTMLInputElement).value = s.turnUrl ?? '';
+  if (activeId !== 'setTurnUser') (document.getElementById('setTurnUser') as HTMLInputElement).value = s.turnUsername ?? '';
+  if (activeId !== 'setTurnPass') (document.getElementById('setTurnPass') as HTMLInputElement).value = s.turnCredential ?? '';
   (document.getElementById('setProfile') as HTMLSelectElement).value = s.defaultProfile;
   (document.getElementById('setLaunchAtLogin') as HTMLInputElement).checked = s.launchAtLogin;
   (document.getElementById('setUnattended') as HTMLInputElement).checked = s.allowUnattended;
@@ -323,9 +326,12 @@ document.getElementById('pairIpSelect')!.addEventListener('change', (e) => {
 document.getElementById('saveNetBtn')!.addEventListener('click', async () => {
   const port = Number((document.getElementById('setPort') as HTMLInputElement).value);
   const relayUrl = (document.getElementById('setRelayUrl') as HTMLInputElement).value;
+  const turnUrl = (document.getElementById('setTurnUrl') as HTMLInputElement).value;
+  const turnUsername = (document.getElementById('setTurnUser') as HTMLInputElement).value;
+  const turnCredential = (document.getElementById('setTurnPass') as HTMLInputElement).value;
   const defaultProfile = (document.getElementById('setProfile') as HTMLSelectElement).value as StreamProfileId;
   const launchAtLogin = (document.getElementById('setLaunchAtLogin') as HTMLInputElement).checked;
-  await api.updateSettings({ port, relayUrl, defaultProfile, launchAtLogin });
+  await api.updateSettings({ port, relayUrl, turnUrl, turnUsername, turnCredential, defaultProfile, launchAtLogin });
 });
 
 document.getElementById('setUnattended')!.addEventListener('change', (e) => {
