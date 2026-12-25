@@ -105,7 +105,22 @@ jobs:
           java-version: "21"
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          SDKMGR="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMGR" ]; then
+            mkdir -p "$SDK_DIR/cmdline-tools"
+            curl -sSL "https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip" -o /tmp/cmdline-tools.zip
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cl-extract
+            rm -rf "$SDK_DIR/cmdline-tools/latest"
+            mv /tmp/cl-extract/cmdline-tools "$SDK_DIR/cmdline-tools/latest"
+            rm -rf /tmp/cmdline-tools.zip /tmp/cl-extract
+          fi
+          yes | "$SDKMGR" --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1 || true
+          "$SDKMGR" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0" || \
+            "$SDKMGR" --sdk_root="$SDK_DIR" "platform-tools" "platforms/android-37.0" "build-tools/36.0.0"
 
       - name: Install dependencies & sync Capacitor
         run: |
@@ -121,7 +136,6 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           mkdir -p release
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
           cd android
           chmod +x gradlew
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then

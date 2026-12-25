@@ -61,6 +61,7 @@ jobs:
             Write-Host "host/package.json not present; skipping host build."
             exit 0
           }
+          npm ci --no-audit --no-fund
           cd host
           npm ci --no-audit --no-fund
           npm run lint
