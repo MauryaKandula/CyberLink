@@ -25,6 +25,31 @@ interface PersistedData {
   devices: StoredDevice[];
 }
 
+export function normalizeRelayUrl(raw: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+      if (!u.pathname || u.pathname === '/') u.pathname = '/relay';
+      return u.toString();
+    } catch {
+      return trimmed;
+    }
+  }
+  if (/^wss?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      if (!u.pathname || u.pathname === '/') u.pathname = '/relay';
+      return u.toString();
+    } catch {
+      return trimmed;
+    }
+  }
+  return `wss://${trimmed.replace(/\/+$/, '')}/relay`;
+}
+
 export function defaultSettings(homedir = os.homedir()): HostSettings {
   return {
     port: DEFAULT_HOST_PORT,
@@ -66,11 +91,13 @@ export class MemoryHostStore implements IHostStore {
   getIdentity(): HostIdentity { return { ...this.identity }; }
   getSettings(): HostSettings { return { ...this.settings, powerActions: { ...this.settings.powerActions } }; }
   updateSettings(patch: Partial<HostSettings>): HostSettings {
-    this.settings = {
+    const next: HostSettings = {
       ...this.settings,
       ...patch,
       powerActions: { ...this.settings.powerActions, ...(patch.powerActions ?? {}) },
     };
+    next.relayUrl = normalizeRelayUrl(next.relayUrl ?? '');
+    this.settings = next;
     return this.getSettings();
   }
   listDevices(): PublicDevice[] {
@@ -142,6 +169,7 @@ export class FileHostStore implements IHostStore {
           settings: {
             ...defaults,
             ...(raw.settings ?? {}),
+            relayUrl: normalizeRelayUrl(raw.settings?.relayUrl ?? ''),
             internetAccessEnabled:
               typeof raw.settings?.internetAccessEnabled === 'boolean'
                 ? raw.settings.internetAccessEnabled
@@ -218,7 +246,7 @@ export class FileHostStore implements IHostStore {
     }
     next.internetAccessEnabled = Boolean(next.internetAccessEnabled);
     next.keepAwake = Boolean(next.keepAwake);
-    next.relayUrl = (next.relayUrl ?? '').trim();
+    next.relayUrl = normalizeRelayUrl(next.relayUrl ?? '');
     next.turnUrl = (next.turnUrl ?? '').trim();
     next.turnUsername = (next.turnUsername ?? '').trim();
     next.turnCredential = (next.turnCredential ?? '').trim();

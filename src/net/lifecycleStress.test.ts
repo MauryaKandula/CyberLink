@@ -223,4 +223,64 @@ test('Auth denial, session expiry, and relay impersonation rejection', async () 
     attacker?.close();
     await relaySrv.close();
   }
+
+  // 3. session-expired produces error.code === 'host-ended', message === 'session-expired', state === 'ended'
+  const expStore = new MemoryHostStore('ExpPC');
+  expStore.updateSettings({ allowUnattended: true });
+  expStore.saveNewDevice(
+    {
+      deviceId,
+      name: 'ExpPhone',
+      platform: 'android',
+      fingerprint: shortFingerprint(deviceSecret),
+      perms: [...DEFAULT_PERMISSIONS],
+      unattended: true,
+      pairedAt: Date.now(),
+      lastSeen: Date.now(),
+    },
+    deviceSecret,
+  );
+  const coreExp = new SignalingCore({
+    store: expStore,
+    approver: { requestApproval: async () => false },
+    sessionTtlMs: 150,
+  });
+  const expPort = await coreExp.listen(0, '127.0.0.1');
+  const expHost: SavedHost = {
+    hostId: expStore.getIdentity().hostId,
+    hostName: 'ExpPC',
+    url: `ws://127.0.0.1:${expPort}/signal`,
+    deviceId,
+    deviceSecret: b64u(deviceSecret),
+    pairedAt: Date.now(),
+    fingerprint: shortFingerprint(deviceSecret),
+  };
+  try {
+    const sess = new CyberLinkSession(
+      expHost,
+      { profile: 'balanced', audio: false },
+      {
+        WebSocketImpl: WsCtor,
+        RTCPeerConnectionFactory: () => createStubPeerConnection(),
+        fetchImpl: (async () => ({ ok: false })) as unknown as typeof fetch,
+      },
+    );
+    const result = await new Promise<{ err: SessionError | null; state: string }>((resolve, reject) => {
+      let seenErr: SessionError | null = null;
+      const t = setTimeout(() => reject(new Error('timeout waiting for session-expired')), 3000);
+      sess.on('error', (e) => { seenErr = e; });
+      sess.on('state', (st) => {
+        if (st === 'ended') {
+          clearTimeout(t);
+          resolve({ err: seenErr, state: st });
+        }
+      });
+      sess.connect();
+    });
+    assert.equal(result.state, 'ended');
+    assert.equal(result.err?.code, 'host-ended');
+    assert.equal(result.err?.message, 'session-expired');
+  } finally {
+    await coreExp.close();
+  }
 });

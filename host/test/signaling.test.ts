@@ -348,3 +348,13 @@ test('LanDiscoveryResponder: replies unicast to cl.discover without secrets', as
     await responder.close();
   }
 });
+
+test('MemoryHostStore: normalizeRelayUrl normalizes https/wss/bare hosts and preserves empty string', () => {
+  const store = new MemoryHostStore('RelayNormPC');
+  assert.equal(store.updateSettings({ relayUrl: 'https://relay.example.com' }).relayUrl, 'wss://relay.example.com/relay');
+  assert.equal(store.updateSettings({ relayUrl: 'wss://relay.example.com' }).relayUrl, 'wss://relay.example.com/relay');
+  assert.equal(store.updateSettings({ relayUrl: 'http://192.168.1.5:8787' }).relayUrl, 'ws://192.168.1.5:8787/relay');
+  assert.equal(store.updateSettings({ relayUrl: 'relay.example.com' }).relayUrl, 'wss://relay.example.com/relay');
+  assert.equal(store.updateSettings({ relayUrl: 'wss://relay.example.com/custom' }).relayUrl, 'wss://relay.example.com/custom');
+  assert.equal(store.updateSettings({ relayUrl: '' }).relayUrl, '');
+});

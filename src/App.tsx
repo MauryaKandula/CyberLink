@@ -132,18 +132,29 @@ export default function App() {
       });
       sessionRef.current = sess;
 
+      let terminalError: SessionError | null = null;
+
       sess.on('state', (st) => {
         setSessionState(st);
         if (st === 'streaming') {
           setScreen('session');
           hostStore.save({ ...host, lastConnectedAt: Date.now() }).then(refreshHosts).catch(() => {});
         } else if (st === 'ended') {
-          teardownSession();
-          setScreen('devices');
+          if (terminalError !== null) {
+            if (sessionRef.current === sess) {
+              sessionRef.current = null;
+            }
+            setMediaStream(null);
+            setScreen('connecting');
+          } else {
+            teardownSession();
+            setScreen('devices');
+          }
         }
       });
 
       sess.on('error', (err) => {
+        terminalError = err;
         setSessionError(err);
         setScreen('connecting');
       });
