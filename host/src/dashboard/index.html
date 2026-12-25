@@ -145,12 +145,12 @@
             <div class="field">
               <label for="setProfile">Default Stream Profile</label>
               <select id="setProfile">
-                <option value="auto">AUTO (Dynamic 540p–1080p60)</option>
-                <option value="ghost">GHOST (720p60, 4 Mbps)</option>
-                <option value="balanced">BALANCED (1080p60, 15 Mbps)</option>
-                <option value="overdrive">OVERDRIVE (1440p120, 40 Mbps)</option>
-                <option value="ultra">ULTRA (4K60, 50 Mbps)</option>
-                <option value="saver">MOBILE DATA (540p30, 1.2 Mbps)</option>
+                <option value="auto">AUTO (Dynamic 720p–1080p60)</option>
+                <option value="ghost">GHOST (720p60, 6 Mbps)</option>
+                <option value="balanced">BALANCED (1080p60, 20 Mbps)</option>
+                <option value="overdrive">HYPERDRIVE (1080p120, 35 Mbps)</option>
+                <option value="ultra">ULTRA (1440p60, 45 Mbps)</option>
+                <option value="saver">MOBILE DATA (720p30, 2.5 Mbps)</option>
               </select>
             </div>
             <label class="toggle-row">
@@ -223,12 +223,13 @@
         <div class="kv"><span>Fingerprint</span><strong class="mono" id="approvalFingerprint">—</strong></div>
         <div class="kv"><span>Timeout</span><strong class="mono" id="approvalCountdown">60s</strong></div>
       </div>
-      <label class="toggle-row hidden" id="approveUnattendedWrap" style="margin: 0 0 14px 0;">
-        <span>Trust this device for persistent unattended access (skip future approval prompts)</span>
+      <label class="toggle-row" id="approveUnattendedWrap" style="margin: 0 0 14px 0;">
+        <span>Trust this device for future connections (skip future approval prompts)</span>
         <input type="checkbox" id="approveUnattended" />
       </label>
       <div class="btn-row">
-        <button class="btn btn-primary" id="approveBtn">Allow</button>
+        <button class="btn btn-primary" id="trustApproveBtn">Trust &amp; Allow</button>
+        <button class="btn btn-ghost" id="approveBtn">Allow Once</button>
         <button class="btn btn-danger" id="denyBtn">Deny</button>
       </div>
     </div>

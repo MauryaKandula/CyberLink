@@ -86,10 +86,45 @@ function initWin32Bindings(log?: (...a: unknown[]) => void): Win32Bindings | nul
     const LockWorkStation = user32.func('bool LockWorkStation()');
     const GetCursorPos = user32.func('bool GetCursorPos(_Out_ CYBERLINK_POINT *lpPoint)');
 
+    // Reusable single-event buffers for 240Hz SendInput hot path (zero GC churn)
+    const singleMouseBuf = [{
+      type: 0,
+      u: {
+        mi: { dx: 0, dy: 0, mouseData: 0, dwFlags: 0, time: 0, dwExtraInfo: 0 },
+      },
+    }];
+    const singleKeyBuf = [{
+      type: 1,
+      u: {
+        ki: { wVk: 0, wScan: 0, dwFlags: 0, time: 0, dwExtraInfo: 0 },
+      },
+    }];
+
     cachedBindings = {
       inputSize,
       sendInputs(inputs: readonly InputRecord[]): number {
-        if (inputs.length === 0) return 0;
+        const len = inputs.length;
+        if (len === 0) return 0;
+        if (len === 1) {
+          const r = inputs[0];
+          if (r.type === 0) {
+            const mi = singleMouseBuf[0].u.mi;
+            mi.dx = r.dx | 0;
+            mi.dy = r.dy | 0;
+            mi.mouseData = r.mouseData >>> 0;
+            mi.dwFlags = r.dwFlags >>> 0;
+            mi.time = (r.time ?? 0) >>> 0;
+            mi.dwExtraInfo = r.dwExtraInfo ?? 0;
+            return SendInput(1, singleMouseBuf, inputSize);
+          }
+          const ki = singleKeyBuf[0].u.ki;
+          ki.wVk = r.wVk & 0xffff;
+          ki.wScan = r.wScan & 0xffff;
+          ki.dwFlags = r.dwFlags >>> 0;
+          ki.time = (r.time ?? 0) >>> 0;
+          ki.dwExtraInfo = r.dwExtraInfo ?? 0;
+          return SendInput(1, singleKeyBuf, inputSize);
+        }
         const nativeInputs = inputs.map((r) => {
           if (r.type === 0) {
             return {
@@ -119,7 +154,7 @@ function initWin32Bindings(log?: (...a: unknown[]) => void): Win32Bindings | nul
             },
           };
         });
-        return SendInput(nativeInputs.length, nativeInputs, inputSize);
+        return SendInput(len, nativeInputs, inputSize);
       },
       getSystemMetrics(index: number): number {
         return GetSystemMetrics(index | 0);

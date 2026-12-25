@@ -9,7 +9,16 @@ export interface CaptureStartPayload {
   audio: boolean;
   maxWidth?: number;
   maxHeight?: number;
-  iceServers: Array<{ urls: string[] }>;
+  monitorWidth?: number;
+  monitorHeight?: number;
+  iceServers: Array<{ urls: string[]; username?: string; credential?: string }>;
+}
+
+export interface BenchLoopbackRequest {
+  sourceId: string;
+  monitorWidth: number;
+  monitorHeight: number;
+  durationSec?: number;
 }
 
 contextBridge.exposeInMainWorld('cyberlinkCapture', {
@@ -25,11 +34,19 @@ contextBridge.exposeInMainWorld('cyberlinkCapture', {
   onSwitchProfile: (cb: (sessionId: string, profile: StreamProfileId) => void) => {
     ipcRenderer.on('capture:profile', (_e, sessionId, profile) => cb(sessionId, profile));
   },
-  onSwitchMonitor: (cb: (sessionId: string, sourceId: string) => void) => {
-    ipcRenderer.on('capture:monitor', (_e, sessionId, sourceId) => cb(sessionId, sourceId));
+  onSwitchMonitor: (cb: (sessionId: string, sourceId: string, monitorWidth?: number, monitorHeight?: number) => void) => {
+    ipcRenderer.on('capture:monitor', (_e, sessionId, sourceId, monitorWidth, monitorHeight) =>
+      cb(sessionId, sourceId, monitorWidth, monitorHeight),
+    );
   },
   onSendCtrl: (cb: (sessionId: string, json: string) => void) => {
     ipcRenderer.on('capture:sendCtrl', (_e, sessionId, json) => cb(sessionId, json));
+  },
+  onBenchLoopback: (cb: (req: BenchLoopbackRequest) => void) => {
+    ipcRenderer.on('capture:benchLoopback', (_e, req) => cb(req));
+  },
+  sendBenchResult: (result: unknown) => {
+    ipcRenderer.send('capture:benchResult', result);
   },
 
   sendSignal: (sessionId: string, body: SignalBody) => {

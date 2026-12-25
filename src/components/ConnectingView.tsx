@@ -21,7 +21,8 @@ const STATE_LABELS: Record<SessionState, { title: string; detail: string; step: 
   'awaiting-approval': { title: 'Awaiting Approval', detail: 'Click Allow on your PC to start streaming…', step: 3 },
   negotiating: { title: 'Negotiating', detail: 'Establishing encrypted WebRTC media & data channels…', step: 4 },
   streaming: { title: 'Connected', detail: 'Stream active.', step: 5 },
-  reconnecting: { title: 'Reconnecting', detail: 'Transient drop detected, retrying with backoff…', step: 1 },
+  degraded: { title: 'Link Degraded', detail: 'Attempting ICE restart to recover stream…', step: 3 },
+  reconnecting: { title: 'Reconnecting', detail: 'Transient drop detected, auto-retrying…', step: 1 },
   failed: { title: 'Connection Failed', detail: 'Unable to establish session.', step: 0 },
   ended: { title: 'Session Ended', detail: 'The session has closed.', step: 0 },
 };

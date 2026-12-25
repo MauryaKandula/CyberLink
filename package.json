@@ -1,7 +1,7 @@
 {
   "name": "cyberlink",
   "private": false,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "CyberLink — Ultra-low-latency WebRTC remote desktop, wireless mouse, keyboard, gamepad, and media deck.",
   "license": "MIT",
   "type": "module",

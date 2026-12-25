@@ -218,7 +218,7 @@ export function SettingsView({ settings, onChange, onBack }: SettingsViewProps) 
           <Shield className="w-5 h-5 text-[var(--cl-emerald)] shrink-0 mt-0.5" />
           <div className="text-xs text-[var(--cl-text-muted)] leading-relaxed">
             <div className="text-sm font-semibold text-[var(--cl-text)] mb-1">
-              CyberLink Client v1.1.0
+              CyberLink Client v1.2.0
             </div>
             <p className="mb-1.5">
               Device keys are stored locally. Pairing uses a one-time 80-bit secret, and all WebRTC SDP/ICE signaling is sealed with mutual HMAC authentication.

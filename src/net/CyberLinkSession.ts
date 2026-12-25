@@ -28,6 +28,9 @@ import {
   verifyHostAuthProof,
 } from '../../shared/secureChannel.ts';
 import { AdaptiveQualityController } from './adaptiveQuality.ts';
+import { probeHostEndpoint } from './discovery.ts';
+import { saveHost } from './hostStore.ts';
+import { discoverHostById } from './lanDiscovery.ts';
 import type { WebSocketConstructor, WebSocketLike } from './pairing.ts';
 import type {
   ICyberLinkSession,
@@ -46,13 +49,18 @@ const ICE_FETCH_TIMEOUT_MS = 2_500;
 const ICE_DISCONNECT_RESTART_MS = 2_000;
 const STATS_INTERVAL_MS = 1_000;
 const PING_INTERVAL_MS = 2_000;
+const WATCHDOG_INTERVAL_MS = 1_000;
+const HEARTBEAT_TIMEOUT_MS = 6_000;
+const DEGRADED_RECOVERY_GRACE_MS = 3_500;
+const HANDSHAKE_TIMEOUT_MS = 12_000;
 const GAMEPAD_KEEPALIVE_MS = 100;
-const MOVE_IMMEDIATE_MS = 8;
-const MAX_RECONNECT_ATTEMPTS = 10;
+const MOVE_IMMEDIATE_MS = 4;
+const MOVE_COALESCE_MS = 4;
+const FAST_BACKOFF_CAP_MS = 8_000;
+const IMMORTAL_POLL_MS = 12_000;
 const BASE_BACKOFF_MS = 500;
-const MAX_BACKOFF_MS = 8_000;
-const FILE_BUFFER_HIGH_WATER = 256 * 1024;
-const FILE_BUFFER_LOW_THRESHOLD = 64 * 1024;
+const FILE_BUFFER_HIGH_WATER = 64 * 1024;
+const FILE_BUFFER_LOW_THRESHOLD = 16 * 1024;
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }];
 
 export interface SessionDeps {
@@ -61,6 +69,13 @@ export interface SessionDeps {
   fetchImpl?: typeof fetch;
   requestAnimationFrameImpl?: (cb: () => void) => number;
   cancelAnimationFrameImpl?: (id: number) => void;
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+  watchdogIntervalMs?: number;
+  degradedGraceMs?: number;
+  handshakeTimeoutMs?: number;
+  directTimeoutMs?: number;
+  discoverHostByIdImpl?: (hostId: string, timeoutMs?: number) => Promise<{ url: string } | null>;
 }
 
 type ListenerMap = {
@@ -109,6 +124,7 @@ export class CyberLinkSession implements ICyberLinkSession {
     profile: new Set(),
     stats: new Set(),
     denied: new Set(),
+    hostUrlUpdated: new Set(),
     fileProgress: new Set(),
   };
 
@@ -129,18 +145,28 @@ export class CyberLinkSession implements ICyberLinkSession {
 
   private userDisconnected = false;
   private terminalError = false;
-  private reconnectAttempts = 0;
+  private _reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private iceDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private signalPingTimer: ReturnType<typeof setInterval> | null = null;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private connectEpoch = 0;
+  private stateEnteredAt = 0;
+  private lastSignalPongAt = 0;
+  private lastCtrlPongAt = 0;
+  private degradedSinceAt = 0;
+  private iceRestartSentForDegrade = false;
+  private lanUpgradeInFlight = false;
+  private pendingDiscoveredUrl: string | null = null;
+  private replacedKickTimestamps: number[] = [];
 
   // Input coalescing
   private pendingRelDx = 0;
   private pendingRelDy = 0;
   private pendingAbs: { nx: number; ny: number } | null = null;
-  private moveRafId: number | null = null;
+  private moveCoalesceTimer: ReturnType<typeof setTimeout> | null = null;
   private lastMoveSentAt = 0;
 
   private lastGamepad: GamepadSnapshot | null = null;
@@ -149,6 +175,13 @@ export class CyberLinkSession implements ICyberLinkSession {
   // Stats & RTT
   private lastStats: LiveStats | null = null;
   private lastInputRttMs: number | null = null;
+  private lastHostStats: {
+    encoderImpl: string | null;
+    powerEfficientEncoder: boolean | null;
+    encodeMs: number | null;
+    qualityLimitationReason: string | null;
+    fps: number | null;
+  } | null = null;
   private statsInFlight = false;
   private prevBytesReceived = 0;
   private prevStatsTimestamp = 0;
@@ -162,6 +195,7 @@ export class CyberLinkSession implements ICyberLinkSession {
   private removeOnlineListener: (() => void) | null = null;
   private removeOfflineListener: (() => void) | null = null;
   private removeConnectionListener: (() => void) | null = null;
+  private removeVisibilityListener: (() => void) | null = null;
   private removeAppListener: (() => void) | null = null;
 
   // Adaptive quality controller (active when profile === 'auto')
@@ -190,6 +224,10 @@ export class CyberLinkSession implements ICyberLinkSession {
     return this._path;
   }
 
+  get reconnectAttempt(): number {
+    return this._reconnectAttempts;
+  }
+
   on<K extends keyof SessionEvents>(ev: K, fn: (payload: SessionEvents[K]) => void): () => void {
     const set = this.listeners[ev] as Set<(payload: SessionEvents[K]) => void>;
     set.add(fn);
@@ -212,6 +250,12 @@ export class CyberLinkSession implements ICyberLinkSession {
   private setState(next: SessionState): void {
     if (this._state === next) return;
     this._state = next;
+    this.stateEnteredAt = nowMs();
+    if (next === 'streaming') {
+      this.degradedSinceAt = 0;
+      this.iceRestartSentForDegrade = false;
+      this._reconnectAttempts = 0;
+    }
     this.emit('state', next);
   }
 
@@ -230,8 +274,19 @@ export class CyberLinkSession implements ICyberLinkSession {
     }
     this.userDisconnected = false;
     this.terminalError = false;
-    this.reconnectAttempts = 0;
+    this._reconnectAttempts = 0;
     this.registerNetworkListeners();
+    void this.startAttempt();
+  }
+
+  retryNow(): void {
+    if (this.userDisconnected || this.terminalError) return;
+    if (this._state === 'streaming') return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this._reconnectAttempts = 0;
     void this.startAttempt();
   }
 
@@ -264,7 +319,7 @@ export class CyberLinkSession implements ICyberLinkSession {
   private async startAttempt(): Promise<void> {
     const epoch = ++this.connectEpoch;
     this.teardownTransport();
-    this.setState(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
+    this.setState(this._reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
 
     const WsImpl =
       this.deps.WebSocketImpl ??
@@ -276,22 +331,48 @@ export class CyberLinkSession implements ICyberLinkSession {
       return;
     }
 
+    const directTimeout = this.deps.directTimeoutMs ?? DIRECT_CONNECT_TIMEOUT_MS;
     let ws: WebSocketLike | null = null;
     let activeUrl = this.host.url;
     let activePath: TransportPath = 'direct';
+    this.pendingDiscoveredUrl = null;
 
     try {
-      ws = await this.openSocket(WsImpl, this.host.url, DIRECT_CONNECT_TIMEOUT_MS);
+      ws = await this.openSocket(WsImpl, this.host.url, directTimeout);
     } catch {
       if (this.userDisconnected || epoch !== this.connectEpoch) return;
-      const allowRelay = this.options.allowRelay !== false;
-      if (allowRelay && this.host.relayUrl) {
-        try {
-          ws = await this.openSocket(WsImpl, this.host.relayUrl, DIRECT_CONNECT_TIMEOUT_MS * 2);
-          activeUrl = this.host.relayUrl;
-          activePath = 'relay';
-        } catch {
-          ws = null;
+
+      // DHCP IP healing: probe local LAN via UDP discovery before falling back to relay.
+      // SECURITY: Do NOT persist discovered URL until mutual HMAC auth succeeds (auth.ok)!
+      const discoverFn = this.deps.discoverHostByIdImpl ?? discoverHostById;
+      try {
+        const found = await discoverFn(this.host.hostId, 450);
+        if (this.userDisconnected || epoch !== this.connectEpoch) return;
+        if (found && found.url && found.url !== this.host.url) {
+          try {
+            ws = await this.openSocket(WsImpl, found.url, directTimeout);
+            activeUrl = found.url;
+            activePath = 'direct';
+            this.pendingDiscoveredUrl = found.url;
+          } catch {
+            ws = null;
+          }
+        }
+      } catch {
+        // ignore discovery error
+      }
+
+      if (!ws) {
+        if (this.userDisconnected || epoch !== this.connectEpoch) return;
+        const allowRelay = this.options.allowRelay !== false;
+        if (allowRelay && this.host.relayUrl) {
+          try {
+            ws = await this.openSocket(WsImpl, this.host.relayUrl, directTimeout * 2);
+            activeUrl = this.host.relayUrl;
+            activePath = 'relay';
+          } catch {
+            ws = null;
+          }
         }
       }
     }
@@ -308,13 +389,93 @@ export class CyberLinkSession implements ICyberLinkSession {
 
     this.ws = ws;
     this._path = activePath;
+    const tNow = nowMs();
+    this.lastSignalPongAt = tNow;
+    this.lastCtrlPongAt = tNow;
 
     if (activePath === 'relay') {
       ws.send(JSON.stringify({ t: 'relay.client', hostId: this.host.hostId }));
     }
 
     this.attachSocketHandlers(ws, activeUrl, epoch);
+    this.startSignalHeartbeat(ws, epoch);
+    this.startWatchdog(epoch);
     this.beginAuth(ws);
+  }
+
+  private startSignalHeartbeat(ws: WebSocketLike, epoch: number): void {
+    if (this.signalPingTimer) clearInterval(this.signalPingTimer);
+    const interval = this.deps.heartbeatIntervalMs ?? PING_INTERVAL_MS;
+    this.signalPingTimer = setInterval(() => {
+      if (this.userDisconnected || epoch !== this.connectEpoch || this.ws !== ws) return;
+      if (ws.readyState === 1) {
+        try {
+          ws.send(JSON.stringify({ t: 'ping', ts: nowMs() } satisfies ClientSignal));
+        } catch {
+          // ignore; watchdog will catch dead socket
+        }
+      }
+    }, interval);
+  }
+
+  private startWatchdog(epoch: number): void {
+    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+    const interval = this.deps.watchdogIntervalMs ?? WATCHDOG_INTERVAL_MS;
+    const hbTimeout = this.deps.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
+    const graceMs = this.deps.degradedGraceMs ?? DEGRADED_RECOVERY_GRACE_MS;
+    const hsTimeout = this.deps.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
+
+    this.watchdogTimer = setInterval(() => {
+      if (this.userDisconnected || this.terminalError || epoch !== this.connectEpoch) return;
+      const now = nowMs();
+      const st = this._state;
+
+      // Handshake stuck guard (exclude awaiting-approval which waits for owner)
+      if (st === 'connecting' || st === 'authenticating' || st === 'negotiating') {
+        if (this.stateEnteredAt > 0 && now - this.stateEnteredAt > hsTimeout) {
+          this.scheduleReconnect(`Handshake timed out in state ${st}`);
+        }
+        return;
+      }
+
+      if (st !== 'streaming' && st !== 'degraded') return;
+
+      const signalDead = now - this.lastSignalPongAt > hbTimeout;
+      const ctrlOpen = this.ctrlDc !== null && this.ctrlDc.readyState === 'open';
+      const ctrlDead = ctrlOpen && now - this.lastCtrlPongAt > hbTimeout;
+      const iceDisconnected = this.pc?.iceConnectionState === 'disconnected';
+
+      if (!signalDead && !ctrlDead && !iceDisconnected) {
+        if (st === 'degraded') {
+          this.setState('streaming');
+        }
+        return;
+      }
+
+      if (st === 'streaming') {
+        this.releaseAll();
+        this.degradedSinceAt = now;
+        this.iceRestartSentForDegrade = false;
+        this.setState('degraded');
+      }
+
+      // If signaling WS is dead (half-open Wi-Fi drop!), do not wait on ICE restart into a zombie socket!
+      if (signalDead) {
+        this.scheduleReconnect('Signaling heartbeat lost (half-open socket)');
+        return;
+      }
+
+      // Signaling WS is alive: try one ICE restart before rebuilding transport
+      if (!this.iceRestartSentForDegrade) {
+        this.iceRestartSentForDegrade = true;
+        this.sendSealed({ k: 'restart' });
+        return;
+      }
+
+      if (now - this.degradedSinceAt > graceMs) {
+        this.scheduleReconnect('Transport degraded beyond recovery grace window');
+      }
+    }, interval);
   }
 
   private openSocket(WsImpl: WebSocketConstructor, url: string, timeoutMs: number): Promise<WebSocketLike> {
@@ -411,7 +572,27 @@ export class CyberLinkSession implements ICyberLinkSession {
     signalingUrl: string,
     epoch: number
   ): Promise<void> {
+    this.lastSignalPongAt = nowMs();
+
+    if (msg.t === 'pong') {
+      if (this._state === 'degraded' && this.pc?.iceConnectionState === 'connected') {
+        this.setState('streaming');
+      }
+      return;
+    }
+
     if (msg.t === 'session.end') {
+      if (msg.reason === 'replaced-by-reconnect') {
+        const now = nowMs();
+        this.replacedKickTimestamps = this.replacedKickTimestamps.filter((t) => now - t < 15_000);
+        this.replacedKickTimestamps.push(now);
+        if (this.replacedKickTimestamps.length >= 3) {
+          this.failTerminal('host-ended', 'Session opened on another device sharing this ID');
+          return;
+        }
+        this.scheduleReconnect('Session replaced by a newer connection');
+        return;
+      }
       this.failTerminal('host-ended', msg.reason || 'Host ended the session');
       return;
     }
@@ -465,14 +646,24 @@ export class CyberLinkSession implements ICyberLinkSession {
         this.currentNh
       );
       if (!validHost) {
+        this.pendingDiscoveredUrl = null;
         this.failTerminal('auth-failed', 'Host authentication proof invalid (possible MITM)');
         return;
+      }
+
+      // Now that mutual HMAC proof is verified, safely persist any DHCP-discovered LAN URL
+      if (this.pendingDiscoveredUrl && this.pendingDiscoveredUrl !== this.host.url) {
+        const verifiedUrl = this.pendingDiscoveredUrl;
+        this.pendingDiscoveredUrl = null;
+        this.host.url = verifiedUrl;
+        void saveHost({ ...this.host }).catch(() => {});
+        this.emit('hostUrlUpdated', verifiedUrl);
       }
 
       const sk = deriveSessionKey(this.deviceSecretBytes, this.currentNc, this.currentNh);
       this.signalChannel = new SecureSignalChannel(sk, 'client');
       this.perms = new Set(msg.perms);
-      this.reconnectAttempts = 0;
+      this._reconnectAttempts = 0;
       this.setState('negotiating');
 
       await this.startWebRtc(signalingUrl, epoch);
@@ -579,7 +770,7 @@ export class CyberLinkSession implements ICyberLinkSession {
           clearTimeout(this.iceDisconnectTimer);
           this.iceDisconnectTimer = null;
         }
-        if (this._state === 'negotiating') {
+        if (this._state === 'negotiating' || this._state === 'degraded') {
           this.setState('streaming');
         }
       } else if (st === 'disconnected') {
@@ -708,8 +899,9 @@ export class CyberLinkSession implements ICyberLinkSession {
       this.ctrlDc = dc;
       dc.onopen = () => {
         if (this.ctrlDc !== dc) return;
+        this.lastCtrlPongAt = nowMs();
         this.startPingLoop(dc);
-        if (this._state === 'negotiating') {
+        if (this._state === 'negotiating' || this._state === 'degraded') {
           this.setState('streaming');
         }
       };
@@ -746,12 +938,15 @@ export class CyberLinkSession implements ICyberLinkSession {
       case 'hello':
         this.perms = new Set(msg.perms);
         this.emit('hello', msg);
-        if (this._state === 'negotiating') {
+        if (this._state === 'negotiating' || this._state === 'degraded') {
           this.setState('streaming');
         }
         break;
       case 'telemetry':
         this.emit('telemetry', msg.data);
+        break;
+      case 'streamStats':
+        this.lastHostStats = msg.data;
         break;
       case 'clip':
         this.emit('clipboard', msg.text);
@@ -763,7 +958,11 @@ export class CyberLinkSession implements ICyberLinkSession {
         this.emit('profile', msg.id);
         break;
       case 'pong':
+        this.lastCtrlPongAt = nowMs();
         this.lastInputRttMs = Math.max(0, Math.round(nowMs() - msg.ts));
+        if (this._state === 'degraded') {
+          this.setState('streaming');
+        }
         break;
       case 'denied':
         this.emit('denied', msg.what);
@@ -934,6 +1133,11 @@ export class CyberLinkSession implements ICyberLinkSession {
         codec,
         decoderImpl,
         powerEfficientDecoder,
+        encoderImpl: this.lastHostStats?.encoderImpl ?? null,
+        powerEfficientEncoder: this.lastHostStats?.powerEfficientEncoder ?? null,
+        encodeMs: this.lastHostStats?.encodeMs ?? null,
+        qualityLimitationReason: this.lastHostStats?.qualityLimitationReason ?? null,
+        hostFps: this.lastHostStats?.fps ?? null,
         candidateType,
         path: this._path ?? 'direct',
         inputRttMs: this.lastInputRttMs,
@@ -975,20 +1179,15 @@ export class CyberLinkSession implements ICyberLinkSession {
 
   private scheduleMoveFlush(): void {
     const t = nowMs();
-    if (t - this.lastMoveSentAt > MOVE_IMMEDIATE_MS) {
+    if (t - this.lastMoveSentAt >= MOVE_IMMEDIATE_MS) {
       this.flushMoves();
       return;
     }
-    if (this.moveRafId !== null) return;
-    const raf =
-      this.deps.requestAnimationFrameImpl ??
-      (typeof globalThis.requestAnimationFrame === 'function'
-        ? globalThis.requestAnimationFrame.bind(globalThis)
-        : (cb: () => void) => setTimeout(cb, 16) as unknown as number);
-    this.moveRafId = raf(() => {
-      this.moveRafId = null;
+    if (this.moveCoalesceTimer !== null) return;
+    this.moveCoalesceTimer = setTimeout(() => {
+      this.moveCoalesceTimer = null;
       this.flushMoves();
-    });
+    }, MOVE_COALESCE_MS);
   }
 
   private flushMoves(): void {
@@ -1188,12 +1387,18 @@ export class CyberLinkSession implements ICyberLinkSession {
         }
         if (dc.bufferedAmount > FILE_BUFFER_HIGH_WATER) {
           await new Promise<void>((resolve) => {
+            let timer: ReturnType<typeof setTimeout> | null = null;
             const onLow = () => {
+              if (timer) {
+                clearTimeout(timer);
+                timer = null;
+              }
               dc.removeEventListener('bufferedamountlow', onLow);
               resolve();
             };
             dc.addEventListener('bufferedamountlow', onLow);
-            setTimeout(() => {
+            timer = setTimeout(() => {
+              timer = null;
               dc.removeEventListener('bufferedamountlow', onLow);
               resolve();
             }, 250);
@@ -1227,30 +1432,78 @@ export class CyberLinkSession implements ICyberLinkSession {
     this.releaseAll();
     this.teardownTransport();
 
-    if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-      this.failTerminal('unreachable', `${reason} (max ${MAX_RECONNECT_ATTEMPTS} reconnect attempts exhausted)`);
+    const maxAttempts = this.options.maxReconnectAttempts ?? Infinity;
+    if (this._reconnectAttempts >= maxAttempts) {
+      this.failTerminal('unreachable', `${reason} (max ${maxAttempts} reconnect attempts exhausted)`);
       return;
     }
 
-    this.reconnectAttempts += 1;
-    const delay = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, this.reconnectAttempts - 1));
+    this._reconnectAttempts += 1;
+    const delay =
+      this._reconnectAttempts <= 6
+        ? Math.min(FAST_BACKOFF_CAP_MS, BASE_BACKOFF_MS * Math.pow(2, this._reconnectAttempts - 1))
+        : IMMORTAL_POLL_MS;
     this.setState('reconnecting');
 
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.userDisconnected && !this.terminalError) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          // Stay in recoverable reconnecting state until 'online' event wakes us up
+          this.scheduleReconnect('Waiting for network');
+          return;
+        }
         void this.startAttempt();
       }
     }, delay);
   }
 
+  private maybeUpgradeRelayToLan(): void {
+    if (this.lanUpgradeInFlight || this._path !== 'relay' || this._state !== 'streaming') return;
+    const WsImpl =
+      this.deps.WebSocketImpl ??
+      (typeof globalThis.WebSocket !== 'undefined'
+        ? (globalThis.WebSocket as unknown as WebSocketConstructor)
+        : undefined);
+    if (!WsImpl) return;
+
+    this.lanUpgradeInFlight = true;
+    void probeHostEndpoint(this.host.url, 1200, this.deps.fetchImpl)
+      .then(async (res) => {
+        if (!res.online || this._path !== 'relay' || this._state !== 'streaming' || this.userDisconnected) {
+          return;
+        }
+        // Verify direct WebSocket actually opens before tearing down the live relay session
+        try {
+          const probeWs = await this.openSocket(WsImpl, this.host.url, 1500);
+          try { probeWs.close(1000, 'lan-probe'); } catch { /* ignore */ }
+        } catch {
+          return;
+        }
+        if (this._path === 'relay' && this._state === 'streaming' && !this.userDisconnected) {
+          this._reconnectAttempts = 0;
+          void this.startAttempt();
+        }
+      })
+      .finally(() => {
+        this.lanUpgradeInFlight = false;
+      });
+  }
+
   private triggerImmediateRetry(): void {
-    if (this._state !== 'reconnecting' || this.userDisconnected || this.terminalError) return;
+    if (this._state === 'streaming' && this._path === 'relay') {
+      this.maybeUpgradeRelayToLan();
+      return;
+    }
+    if ((this._state !== 'reconnecting' && this._state !== 'degraded') || this.userDisconnected || this.terminalError) {
+      return;
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this._reconnectAttempts = 0;
     void this.startAttempt();
   }
 
@@ -1258,11 +1511,27 @@ export class CyberLinkSession implements ICyberLinkSession {
     this.unregisterNetworkListeners();
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       const onOnline = () => this.triggerImmediateRetry();
-      const onOffline = () => this.releaseAll();
+      const onOffline = () => {
+        this.releaseAll();
+        if (this._state === 'streaming' && this._path === 'direct') {
+          this.setState('degraded');
+        }
+      };
       window.addEventListener('online', onOnline);
       window.addEventListener('offline', onOffline);
       this.removeOnlineListener = () => window.removeEventListener('online', onOnline);
       this.removeOfflineListener = () => window.removeEventListener('offline', onOffline);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      const onVis = () => {
+        if (document.hidden) {
+          this.releaseAll();
+        } else {
+          this.triggerImmediateRetry();
+        }
+      };
+      document.addEventListener('visibilitychange', onVis);
+      this.removeVisibilityListener = () => document.removeEventListener('visibilitychange', onVis);
     }
     const navConn =
       typeof navigator !== 'undefined'
@@ -1270,11 +1539,15 @@ export class CyberLinkSession implements ICyberLinkSession {
         : undefined;
     if (navConn && typeof navConn.addEventListener === 'function') {
       const onChange = () => {
-        if (this._state === 'reconnecting') {
+        if (this._state === 'reconnecting' || this._state === 'degraded') {
           this.triggerImmediateRetry();
         } else if (this._state === 'streaming') {
           this.releaseAll();
-          this.sendSealed({ k: 'restart' });
+          if (this._path === 'relay') {
+            this.maybeUpgradeRelayToLan();
+          } else {
+            this.sendSealed({ k: 'restart' });
+          }
         }
       };
       navConn.addEventListener('change', onChange);
@@ -1284,11 +1557,7 @@ export class CyberLinkSession implements ICyberLinkSession {
       if (Capacitor.isNativePlatform()) {
         const handlePromise = App.addListener('appStateChange', (state) => {
           if (state.isActive) {
-            if (this._state === 'reconnecting') {
-              this.triggerImmediateRetry();
-            } else if (this._state === 'streaming' && this.pc?.iceConnectionState === 'disconnected') {
-              this.sendSealed({ k: 'restart' });
-            }
+            this.triggerImmediateRetry();
           } else {
             this.releaseAll();
           }
@@ -1315,6 +1584,10 @@ export class CyberLinkSession implements ICyberLinkSession {
       this.removeConnectionListener();
       this.removeConnectionListener = null;
     }
+    if (this.removeVisibilityListener) {
+      this.removeVisibilityListener();
+      this.removeVisibilityListener = null;
+    }
     if (this.removeAppListener) {
       this.removeAppListener();
       this.removeAppListener = null;
@@ -1322,14 +1595,9 @@ export class CyberLinkSession implements ICyberLinkSession {
   }
 
   private teardownTransport(): void {
-    if (this.moveRafId !== null) {
-      const caf =
-        this.deps.cancelAnimationFrameImpl ??
-        (typeof globalThis.cancelAnimationFrame === 'function'
-          ? globalThis.cancelAnimationFrame.bind(globalThis)
-          : (id: number) => clearTimeout(id));
-      caf(this.moveRafId);
-      this.moveRafId = null;
+    if (this.moveCoalesceTimer !== null) {
+      clearTimeout(this.moveCoalesceTimer);
+      this.moveCoalesceTimer = null;
     }
     if (this.iceDisconnectTimer) {
       clearTimeout(this.iceDisconnectTimer);
@@ -1342,6 +1610,14 @@ export class CyberLinkSession implements ICyberLinkSession {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.signalPingTimer) {
+      clearInterval(this.signalPingTimer);
+      this.signalPingTimer = null;
+    }
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
     }
     for (const [id, pending] of this.pendingFileAcks) {
       clearTimeout(pending.timer);

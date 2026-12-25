@@ -1,7 +1,15 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
 import { b64u, randomBytes } from '../../shared/secureChannel.ts';
 import type { SavedHost } from './types.ts';
+
+interface SecureVaultPlugin {
+  get(opts: { key: string }): Promise<{ value: string | null }>;
+  set(opts: { key: string; value: string }): Promise<{ encrypted: boolean }>;
+  remove(opts: { key: string }): Promise<void>;
+}
+
+const SecureVault = registerPlugin<SecureVaultPlugin>('SecureVault');
 
 const HOSTS_STORAGE_KEY = 'cyberlink.hosts.v1';
 const DEVICE_ID_STORAGE_KEY = 'cyberlink.deviceId.v1';
@@ -19,12 +27,49 @@ function isNative(): boolean {
 
 async function readItem(key: string): Promise<string | null> {
   if (isNative()) {
-    const res = await Preferences.get({ key });
-    return res.value ?? null;
+    // 1. Primary: AndroidKeyStore AES-256-GCM vault
+    try {
+      const vaultRes = await SecureVault.get({ key });
+      if (vaultRes && typeof vaultRes.value === 'string') {
+        return vaultRes.value;
+      }
+    } catch {
+      // Plugin unavailable (e.g. older build or test); fall through to Preferences
+    }
+
+    // 2. Legacy migration: @capacitor/preferences -> SecureVault (delete plaintext only when encrypted!)
+    try {
+      const prefRes = await Preferences.get({ key });
+      if (prefRes.value) {
+        try {
+          const saved = await SecureVault.set({ key, value: prefRes.value });
+          if (saved?.encrypted) {
+            await Preferences.remove({ key });
+          }
+        } catch {
+          // ignore migration write failure
+        }
+        return prefRes.value;
+      }
+    } catch {
+      // fall through to localStorage
+    }
   }
+
   if (typeof globalThis.localStorage !== 'undefined') {
     try {
-      return globalThis.localStorage.getItem(key);
+      const val = globalThis.localStorage.getItem(key);
+      if (val && isNative()) {
+        try {
+          const saved = await SecureVault.set({ key, value: val });
+          if (saved?.encrypted) {
+            globalThis.localStorage.removeItem(key);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return val;
     } catch {
       return memoryStore.get(key) ?? null;
     }
@@ -34,7 +79,17 @@ async function readItem(key: string): Promise<string | null> {
 
 async function writeItem(key: string, value: string): Promise<void> {
   if (isNative()) {
-    await Preferences.set({ key, value });
+    let wroteVault = false;
+    try {
+      await SecureVault.set({ key, value });
+      wroteVault = true;
+    } catch {
+      // fallback to Preferences
+    }
+    if (!wroteVault) {
+      await Preferences.set({ key, value });
+    }
+    // Keep legacy backup removed from plaintext prefs? Preserve only as non-destructive fallback if vault failed.
     return;
   }
   if (typeof globalThis.localStorage !== 'undefined') {
@@ -68,7 +123,9 @@ export async function listHosts(): Promise<SavedHost[]> {
   try {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(isValidSavedHost).sort((a, b) => (b.lastConnectedAt ?? b.pairedAt) - (a.lastConnectedAt ?? a.pairedAt));
+    return parsed
+      .filter(isValidSavedHost)
+      .sort((a, b) => (b.lastConnectedAt ?? b.pairedAt) - (a.lastConnectedAt ?? a.pairedAt));
   } catch {
     return [];
   }
@@ -102,6 +159,14 @@ export async function getDeviceId(): Promise<string> {
   const existing = await readItem(DEVICE_ID_STORAGE_KEY);
   if (existing && DEVICE_ID_RE.test(existing)) {
     return existing;
+  }
+  // Recovery: if deviceId key was cleared or migrated separately, reuse saved host's deviceId
+  // so this phone keeps its persistent trusted identity on paired PCs.
+  const hosts = await listHosts();
+  const recovered = hosts.find((h) => DEVICE_ID_RE.test(h.deviceId))?.deviceId;
+  if (recovered) {
+    await writeItem(DEVICE_ID_STORAGE_KEY, recovered);
+    return recovered;
   }
   // 16 random bytes encoded in base64url -> 22 chars of [A-Za-z0-9_-]
   const id = b64u(randomBytes(16));

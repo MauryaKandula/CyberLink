@@ -59,6 +59,7 @@ export interface InputInjector {
   gamepad(s: GamepadSnapshot): void;
   releaseAll(): void; // release every key/button this injector currently holds
   lockWorkstation(): boolean; // user32 LockWorkStation
+  invalidateMetrics?(): void; // invalidate cached GetSystemMetrics virtual desktop bounds
   readonly gamepadMode: 'keyboard-map' | 'xinput' | 'none';
   readonly available: boolean; // false off-Windows or if koffi failed to load
 }

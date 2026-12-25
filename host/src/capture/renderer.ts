@@ -1,4 +1,5 @@
-import { STREAM_PROFILES, type SignalBody, type StreamProfileId } from '../../../shared/protocol';
+import { STREAM_PROFILES, type CtrlHostMsg, type HostStreamStats, type SignalBody, type StreamProfileId } from '../../../shared/protocol';
+import { computeCaptureDimensions, tuneVideoSdp } from '../../../shared/sdpTuning';
 import type { StreamStatsSnapshot } from '../main/types';
 
 interface CaptureStartPayload {
@@ -8,7 +9,16 @@ interface CaptureStartPayload {
   audio: boolean;
   maxWidth?: number;
   maxHeight?: number;
+  monitorWidth?: number;
+  monitorHeight?: number;
   iceServers: Array<{ urls: string[]; username?: string; credential?: string }>;
+}
+
+interface BenchLoopbackRequest {
+  sourceId: string;
+  monitorWidth: number;
+  monitorHeight: number;
+  durationSec?: number;
 }
 
 interface CaptureBridge {
@@ -16,8 +26,10 @@ interface CaptureBridge {
   onEndSession(cb: (sessionId: string) => void): void;
   onSignal(cb: (sessionId: string, body: SignalBody) => void): void;
   onSwitchProfile(cb: (sessionId: string, profile: StreamProfileId) => void): void;
-  onSwitchMonitor(cb: (sessionId: string, sourceId: string) => void): void;
+  onSwitchMonitor(cb: (sessionId: string, sourceId: string, monitorWidth?: number, monitorHeight?: number) => void): void;
   onSendCtrl(cb: (sessionId: string, json: string) => void): void;
+  onBenchLoopback(cb: (req: BenchLoopbackRequest) => void): void;
+  sendBenchResult(result: unknown): void;
   sendSignal(sessionId: string, body: SignalBody): void;
   sendCtrlMsg(sessionId: string, json: string): void;
   sendCtrlOpen(sessionId: string): void;
@@ -46,8 +58,11 @@ interface PeerSession {
   sourceId: string;
   maxWidth?: number;
   maxHeight?: number;
+  monitorWidth?: number;
+  monitorHeight?: number;
   pendingIce: RTCIceCandidateInit[];
   remoteSet: boolean;
+  needsRenegotiate: boolean;
   statsTimer: number;
   statsInFlight: boolean;
   lastBytesSent: number;
@@ -57,15 +72,39 @@ interface PeerSession {
 }
 
 const sessions = new Map<string, PeerSession>();
+const sessionGen = new Map<string, number>();
 
-function profileVideoConstraints(profileId: StreamProfileId, maxWidth?: number, maxHeight?: number) {
-  const p = STREAM_PROFILES[profileId];
-  const h = maxHeight ? Math.min(p.maxHeight, maxHeight) : p.maxHeight;
-  const w = maxWidth ? Math.min(Math.round((h * 16) / 9), maxWidth) : Math.round((h * 16) / 9);
+function nextGen(sessionId: string): number {
+  const g = (sessionGen.get(sessionId) ?? 0) + 1;
+  sessionGen.set(sessionId, g);
+  return g;
+}
+
+function attachVideoTrackEnded(sessionId: string, track: MediaStreamTrack): void {
+  track.onended = () => {
+    api.log(`[capture] Video track ended unexpectedly for ${sessionId} (display disconnected?)`);
+    cleanupSession(sessionId);
+    api.sendSignal(sessionId, { k: 'bye', reason: 'capture-ended' });
+  };
+}
+
+function profileVideoConstraints(
+  profileId: StreamProfileId,
+  maxWidth?: number,
+  maxHeight?: number,
+  monitorWidth?: number,
+  monitorHeight?: number,
+) {
+  const dim = computeCaptureDimensions(profileId, {
+    clientMaxWidth: maxWidth,
+    clientMaxHeight: maxHeight,
+    monitorWidth,
+    monitorHeight,
+  });
   return {
-    maxWidth: Math.max(640, w),
-    maxHeight: Math.max(360, h),
-    maxFrameRate: p.fps,
+    maxWidth: dim.width,
+    maxHeight: dim.height,
+    maxFrameRate: dim.fps,
   };
 }
 
@@ -75,8 +114,10 @@ async function acquireDesktopStream(
   wantAudio: boolean,
   maxWidth?: number,
   maxHeight?: number,
+  monitorWidth?: number,
+  monitorHeight?: number,
 ): Promise<MediaStream> {
-  const vc = profileVideoConstraints(profileId, maxWidth, maxHeight);
+  const vc = profileVideoConstraints(profileId, maxWidth, maxHeight, monitorWidth, monitorHeight);
   const videoMandatory: Record<string, unknown> = {
     chromeMediaSource: 'desktop',
     chromeMediaSourceId: sourceId,
@@ -137,6 +178,18 @@ function preferH264Codec(pc: RTCPeerConnection): void {
   }
 }
 
+function tuneForProfile(sdp: string, profileId: StreamProfileId): string {
+  const effectiveId: StreamProfileId = profileId === 'auto' ? 'balanced' : profileId;
+  const p = STREAM_PROFILES[effectiveId];
+  const audioBitrateKbps = effectiveId === 'saver' ? 48 : effectiveId === 'ghost' ? 96 : 128;
+  return tuneVideoSdp(sdp, {
+    startBitrateKbps: p.startBitrateKbps,
+    minBitrateKbps: p.minBitrateKbps,
+    maxBitrateKbps: p.maxBitrateKbps,
+    audioBitrateKbps,
+  });
+}
+
 async function applyProfileToSender(
   sender: RTCRtpSender | null,
   track: MediaStreamTrack | undefined,
@@ -146,7 +199,8 @@ async function applyProfileToSender(
   const p = STREAM_PROFILES[effectiveId];
   if (track) {
     try {
-      track.contentHint = effectiveId === 'ultra' || effectiveId === 'saver' ? 'detail' : 'motion';
+      // 'detail' keeps desktop IDE/browser text razor crisp; 'motion' favors smoothness for 120Hz/low-bw
+      track.contentHint = effectiveId === 'overdrive' || effectiveId === 'ghost' ? 'motion' : 'detail';
     } catch { /* ignore */ }
   }
   if (!sender) return;
@@ -157,10 +211,13 @@ async function applyProfileToSender(
     }
     params.encodings[0].maxBitrate = p.maxBitrateKbps * 1000;
     params.encodings[0].maxFramerate = p.fps;
+    params.encodings[0].scaleResolutionDownBy = 1;
+    params.encodings[0].networkPriority = 'high';
+    params.encodings[0].priority = 'high';
     params.degradationPreference =
-      effectiveId === 'overdrive' || effectiveId === 'balanced' || effectiveId === 'ghost'
+      effectiveId === 'overdrive' || effectiveId === 'ghost'
         ? 'maintain-framerate'
-        : effectiveId === 'saver' || effectiveId === 'ultra'
+        : effectiveId === 'balanced' || effectiveId === 'ultra'
           ? 'maintain-resolution'
           : 'balanced';
     await sender.setParameters(params);
@@ -170,6 +227,7 @@ async function applyProfileToSender(
 }
 
 function cleanupSession(sessionId: string): void {
+  nextGen(sessionId);
   const s = sessions.get(sessionId);
   if (!s) return;
   sessions.delete(sessionId);
@@ -182,6 +240,7 @@ function cleanupSession(sessionId: string): void {
 
 api.onStartSession(async (payload) => {
   cleanupSession(payload.sessionId);
+  const myGen = sessionGen.get(payload.sessionId) ?? 0;
 
   try {
     const stream = await acquireDesktopStream(
@@ -190,7 +249,17 @@ api.onStartSession(async (payload) => {
       payload.audio,
       payload.maxWidth,
       payload.maxHeight,
+      payload.monitorWidth,
+      payload.monitorHeight,
     );
+
+    // Abort cleanly if session was ended/restarted while capture was initializing
+    if ((sessionGen.get(payload.sessionId) ?? 0) !== myGen) {
+      for (const t of stream.getTracks()) {
+        try { t.stop(); } catch { /* ignore */ }
+      }
+      return;
+    }
 
     const videoTrack = stream.getVideoTracks()[0];
     if (videoTrack) {
@@ -198,11 +267,7 @@ api.onStartSession(async (payload) => {
       api.log(
         `[capture] Stream acquired for ${payload.sessionId}: ${settings.width}x${settings.height} @ ${settings.frameRate}fps`,
       );
-      videoTrack.onended = () => {
-        api.log(`[capture] Video track ended unexpectedly for ${payload.sessionId} (display disconnected?)`);
-        cleanupSession(payload.sessionId);
-        api.sendSignal(payload.sessionId, { k: 'bye', reason: 'capture-ended' });
-      };
+      attachVideoTrackEnded(payload.sessionId, videoTrack);
     }
 
     const pc = new RTCPeerConnection({ iceServers: payload.iceServers });
@@ -273,10 +338,13 @@ api.onStartSession(async (payload) => {
       sourceId: payload.sourceId,
       maxWidth: payload.maxWidth,
       maxHeight: payload.maxHeight,
+      monitorWidth: payload.monitorWidth,
+      monitorHeight: payload.monitorHeight,
       pendingIce: [],
       remoteSet: false,
+      needsRenegotiate: false,
       lastBytesSent: 0,
-      lastStatsTs: Date.now(),
+      lastStatsTs: 0,
       lastEncodeTime: 0,
       lastFramesEncoded: 0,
       statsInFlight: false,
@@ -288,10 +356,10 @@ api.onStartSession(async (payload) => {
           let snap: StreamStatsSnapshot | null = null;
           report.forEach((stat) => {
             if (stat.type === 'outbound-rtp' && stat.kind === 'video') {
-              const now = Date.now();
-              const dt = Math.max(0.1, (now - ps.lastStatsTs) / 1000);
+              const now = typeof stat.timestamp === 'number' ? stat.timestamp : performance.now();
+              const dt = ps.lastStatsTs > 0 && now > ps.lastStatsTs ? (now - ps.lastStatsTs) / 1000 : 0;
               const bytes = Number(stat.bytesSent ?? 0);
-              const bitrateKbps = ps.lastBytesSent > 0 ? Math.round(((bytes - ps.lastBytesSent) * 8) / dt / 1000) : null;
+              const bitrateKbps = dt > 0 && ps.lastBytesSent > 0 ? Math.round(((bytes - ps.lastBytesSent) * 8) / dt / 1000) : null;
               ps.lastBytesSent = bytes;
               ps.lastStatsTs = now;
 
@@ -321,6 +389,22 @@ api.onStartSession(async (payload) => {
           });
           if (snap) {
             api.sendStats(payload.sessionId, snap);
+            const sObj = snap as StreamStatsSnapshot;
+            if (ctrlDc.readyState === 'open') {
+              const hostStats: HostStreamStats = {
+                encoderImpl: sObj.encoderImplementation,
+                powerEfficientEncoder: sObj.powerEfficientEncoder,
+                encodeMs: sObj.encodeMs,
+                qualityLimitationReason: sObj.qualityLimitationReason,
+                fps: sObj.fps,
+                bitrateKbps: sObj.bitrateKbps,
+                width: sObj.width,
+                height: sObj.height,
+                framesDropped: sObj.framesDropped,
+              };
+              const msg: CtrlHostMsg = { k: 'streamStats', data: hostStats };
+              try { ctrlDc.send(JSON.stringify(msg)); } catch { /* ignore */ }
+            }
           }
         } catch { /* ignore */ } finally {
           ps.statsInFlight = false;
@@ -330,13 +414,14 @@ api.onStartSession(async (payload) => {
 
     sessions.set(payload.sessionId, ps);
 
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
+    const rawOffer = await pc.createOffer();
+    const tunedOfferSdp = rawOffer.sdp ? tuneForProfile(rawOffer.sdp, payload.profile) : '';
+    await pc.setLocalDescription({ type: 'offer', sdp: tunedOfferSdp });
     await applyProfileToSender(videoSender, videoTrack, payload.profile);
-    if (offer.sdp) {
-      const hasH264 = /H264/i.test(offer.sdp);
-      api.log(`[capture] Created offer for ${payload.sessionId} (H264=${hasH264})`);
-      api.sendSignal(payload.sessionId, { k: 'offer', sdp: offer.sdp });
+    if (tunedOfferSdp) {
+      const hasH264 = /H264/i.test(tunedOfferSdp);
+      api.log(`[capture] Created tuned offer for ${payload.sessionId} (H264=${hasH264}, profile=${payload.profile})`);
+      api.sendSignal(payload.sessionId, { k: 'offer', sdp: tunedOfferSdp });
     }
   } catch (err) {
     api.log(`[capture] Failed to start session ${payload.sessionId}: ${String(err)}`);
@@ -353,12 +438,24 @@ api.onSignal(async (sessionId, body) => {
   if (!s) return;
 
   if (body.k === 'answer') {
-    await s.pc.setRemoteDescription({ type: 'answer', sdp: body.sdp });
+    const tunedAnswerSdp = tuneForProfile(body.sdp, s.profile);
+    await s.pc.setRemoteDescription({ type: 'answer', sdp: tunedAnswerSdp });
     s.remoteSet = true;
     for (const c of s.pendingIce) {
       try { await s.pc.addIceCandidate(c); } catch { /* ignore */ }
     }
     s.pendingIce = [];
+    if (s.needsRenegotiate && s.pc.signalingState === 'stable') {
+      s.needsRenegotiate = false;
+      try {
+        const rawOffer = await s.pc.createOffer();
+        const tunedSdp = rawOffer.sdp ? tuneForProfile(rawOffer.sdp, s.profile) : '';
+        await s.pc.setLocalDescription({ type: 'offer', sdp: tunedSdp });
+        if (tunedSdp) api.sendSignal(sessionId, { k: 'offer', sdp: tunedSdp });
+      } catch (err) {
+        api.log(`[capture] Deferred profile renegotiation failed: ${String(err)}`);
+      }
+    }
   } else if (body.k === 'ice') {
     if (!body.candidate) return;
     if (!s.remoteSet) {
@@ -368,9 +465,10 @@ api.onSignal(async (sessionId, body) => {
     }
   } else if (body.k === 'restart') {
     try {
-      const offer = await s.pc.createOffer({ iceRestart: true });
-      await s.pc.setLocalDescription(offer);
-      if (offer.sdp) api.sendSignal(sessionId, { k: 'offer', sdp: offer.sdp });
+      const rawOffer = await s.pc.createOffer({ iceRestart: true });
+      const tunedSdp = rawOffer.sdp ? tuneForProfile(rawOffer.sdp, s.profile) : '';
+      await s.pc.setLocalDescription({ type: 'offer', sdp: tunedSdp });
+      if (tunedSdp) api.sendSignal(sessionId, { k: 'offer', sdp: tunedSdp });
     } catch (err) {
       api.log(`[capture] ICE restart failed: ${String(err)}`);
     }
@@ -380,11 +478,12 @@ api.onSignal(async (sessionId, body) => {
 api.onSwitchProfile(async (sessionId, profileId) => {
   const s = sessions.get(sessionId);
   if (!s) return;
+  const prevProfile = s.profile;
   s.profile = profileId;
   const videoTrack = s.stream.getVideoTracks()[0];
   await applyProfileToSender(s.videoSender, videoTrack, profileId);
   if (videoTrack) {
-    const vc = profileVideoConstraints(profileId, s.maxWidth, s.maxHeight);
+    const vc = profileVideoConstraints(profileId, s.maxWidth, s.maxHeight, s.monitorWidth, s.monitorHeight);
     try {
       await videoTrack.applyConstraints({
         width: { max: vc.maxWidth },
@@ -393,23 +492,60 @@ api.onSwitchProfile(async (sessionId, profileId) => {
       });
     } catch { /* desktop track may ignore applyConstraints */ }
   }
+  // Renegotiate SDP when bitrate envelope changes significantly
+  const prevMax = STREAM_PROFILES[prevProfile === 'auto' ? 'balanced' : prevProfile].maxBitrateKbps;
+  const nextMax = STREAM_PROFILES[profileId === 'auto' ? 'balanced' : profileId].maxBitrateKbps;
+  if (prevMax !== nextMax) {
+    if (s.pc.signalingState === 'stable' && s.remoteSet) {
+      s.needsRenegotiate = false;
+      try {
+        const rawOffer = await s.pc.createOffer();
+        const tunedSdp = rawOffer.sdp ? tuneForProfile(rawOffer.sdp, profileId) : '';
+        await s.pc.setLocalDescription({ type: 'offer', sdp: tunedSdp });
+        if (tunedSdp) api.sendSignal(sessionId, { k: 'offer', sdp: tunedSdp });
+      } catch (err) {
+        api.log(`[capture] Profile renegotiation failed: ${String(err)}`);
+      }
+    } else {
+      s.needsRenegotiate = true;
+    }
+  }
 });
 
-api.onSwitchMonitor(async (sessionId, sourceId) => {
+api.onSwitchMonitor(async (sessionId, sourceId, monitorWidth, monitorHeight) => {
   const s = sessions.get(sessionId);
   if (!s || !s.videoSender) return;
   try {
-    const newStream = await acquireDesktopStream(sourceId, s.profile, false, s.maxWidth, s.maxHeight);
+    const nextMonW = monitorWidth ?? s.monitorWidth;
+    const nextMonH = monitorHeight ?? s.monitorHeight;
+    const newStream = await acquireDesktopStream(
+      sourceId,
+      s.profile,
+      false,
+      s.maxWidth,
+      s.maxHeight,
+      nextMonW,
+      nextMonH,
+    );
     const newTrack = newStream.getVideoTracks()[0];
-    if (!newTrack) return;
+    if (!newTrack) {
+      for (const t of newStream.getTracks()) {
+        try { t.stop(); } catch { /* ignore */ }
+      }
+      return;
+    }
+    attachVideoTrackEnded(sessionId, newTrack);
     const oldTrack = s.stream.getVideoTracks()[0];
     await s.videoSender.replaceTrack(newTrack);
     if (oldTrack) {
+      oldTrack.onended = null;
       s.stream.removeTrack(oldTrack);
       oldTrack.stop();
     }
     s.stream.addTrack(newTrack);
     s.sourceId = sourceId;
+    s.monitorWidth = nextMonW;
+    s.monitorHeight = nextMonH;
     await applyProfileToSender(s.videoSender, newTrack, s.profile);
   } catch (err) {
     api.log(`[capture] Switch monitor failed: ${String(err)}`);
@@ -422,4 +558,132 @@ api.onSendCtrl((sessionId, json) => {
   try {
     s.ctrlDc.send(json);
   } catch { /* ignore */ }
+});
+
+api.onBenchLoopback(async (req) => {
+  const durationSec = Math.max(3, Math.min(180, req.durationSec ?? 5));
+  async function runProfile(profileId: StreamProfileId) {
+    const stream = await acquireDesktopStream(
+      req.sourceId,
+      profileId,
+      false,
+      1920,
+      1080,
+      req.monitorWidth,
+      req.monitorHeight,
+    );
+    const track = stream.getVideoTracks()[0];
+    const trackSettings = track?.getSettings?.() ?? {};
+    const pc1 = new RTCPeerConnection({ iceServers: [] });
+    const pc2 = new RTCPeerConnection({ iceServers: [] });
+    pc1.onicecandidate = (e) => e.candidate && void pc2.addIceCandidate(e.candidate).catch(() => {});
+    pc2.onicecandidate = (e) => e.candidate && void pc1.addIceCandidate(e.candidate).catch(() => {});
+    const vid = document.createElement('video');
+    vid.autoplay = true;
+    vid.muted = true;
+    vid.playsInline = true;
+    pc2.ontrack = (e) => {
+      vid.srcObject = e.streams[0];
+      void vid.play().catch(() => {});
+      for (const r of pc2.getReceivers()) {
+        if ('jitterBufferTarget' in r) {
+          (r as RTCRtpReceiver & { jitterBufferTarget: number | null }).jitterBufferTarget = 0;
+        }
+        if ('playoutDelayHint' in r) {
+          (r as RTCRtpReceiver & { playoutDelayHint: number }).playoutDelayHint = 0;
+        }
+      }
+    };
+
+    const sender = pc1.addTrack(track, stream);
+    preferH264Codec(pc1);
+    await applyProfileToSender(sender, track, profileId);
+    const offer = await pc1.createOffer();
+    const tunedOffer = offer.sdp ? tuneForProfile(offer.sdp, profileId) : '';
+    await pc1.setLocalDescription({ type: 'offer', sdp: tunedOffer });
+    await pc2.setRemoteDescription({ type: 'offer', sdp: tunedOffer });
+    const answer = await pc2.createAnswer();
+    await pc2.setLocalDescription(answer);
+    const tunedAnswer = answer.sdp ? tuneForProfile(answer.sdp, profileId) : '';
+    await pc1.setRemoteDescription({ type: 'answer', sdp: tunedAnswer });
+
+    let prevBytes = 0;
+    let prevTs = 0;
+    let prevEncTime = 0;
+    let prevFramesEnc = 0;
+    let outStats: Record<string, unknown> | null = null;
+    let inStats: Record<string, unknown> | null = null;
+    let rttMs: number | null = null;
+
+    for (let i = 0; i < durationSec; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const [s1, s2] = await Promise.all([pc1.getStats(), pc2.getStats()]);
+      s1.forEach((st) => {
+        if (st.type === 'outbound-rtp' && st.kind === 'video') {
+          const dt = prevTs ? Math.max(0.1, (st.timestamp - prevTs) / 1000) : 1;
+          const bytes = Number(st.bytesSent ?? 0);
+          const br = prevBytes ? Math.round(((bytes - prevBytes) * 8) / dt / 1000) : null;
+          const tEnc = Number(st.totalEncodeTime ?? 0);
+          const fEnc = Number(st.framesEncoded ?? 0);
+          const encMs = fEnc > prevFramesEnc && tEnc >= prevEncTime
+            ? Number((((tEnc - prevEncTime) / (fEnc - prevFramesEnc)) * 1000).toFixed(2))
+            : null;
+          prevBytes = bytes;
+          prevTs = st.timestamp || 0;
+          prevEncTime = tEnc;
+          prevFramesEnc = fEnc;
+          outStats = {
+            encoderImplementation: st.encoderImplementation ?? null,
+            powerEfficientEncoder: typeof st.powerEfficientEncoder === 'boolean' ? st.powerEfficientEncoder : null,
+            width: st.frameWidth ?? null,
+            height: st.frameHeight ?? null,
+            fps: st.framesPerSecond ?? null,
+            bitrateKbps: br,
+            encodeMs: encMs,
+            framesEncoded: fEnc,
+            framesDropped: st.framesDropped ?? 0,
+            qualityLimitationReason: st.qualityLimitationReason ?? null,
+          };
+        }
+        if (st.type === 'candidate-pair' && st.state === 'succeeded' && (st.nominated || st.selected)) {
+          rttMs = typeof st.currentRoundTripTime === 'number'
+            ? Number((st.currentRoundTripTime * 1000).toFixed(2))
+            : null;
+        }
+      });
+      s2.forEach((st) => {
+        if (st.type === 'inbound-rtp' && st.kind === 'video') {
+          const fDec = Number(st.framesDecoded ?? 0);
+          const tDec = Number(st.totalDecodeTime ?? 0);
+          const jbDelay = Number(st.jitterBufferDelay ?? 0);
+          const jbEmit = Number(st.jitterBufferEmittedCount ?? 0);
+          inStats = {
+            decoderImplementation: st.decoderImplementation ?? null,
+            powerEfficientDecoder: typeof st.powerEfficientDecoder === 'boolean' ? st.powerEfficientDecoder : null,
+            width: st.frameWidth ?? null,
+            height: st.frameHeight ?? null,
+            fps: st.framesPerSecond ?? null,
+            framesDecoded: fDec,
+            framesDropped: st.framesDropped ?? 0,
+            decodeMs: fDec > 0 ? Number(((tDec / fDec) * 1000).toFixed(2)) : null,
+            jitterBufferMs: jbEmit > 0 ? Number(((jbDelay / jbEmit) * 1000).toFixed(2)) : null,
+          };
+        }
+      });
+    }
+
+    pc1.close();
+    pc2.close();
+    track?.stop();
+    vid.srcObject = null;
+    return { profileId, trackSettings, out: outStats, in: inStats, rttMs };
+  }
+
+  try {
+    const balanced = await runProfile('balanced');
+    const overdrive = await runProfile('overdrive');
+    api.sendBenchResult({ ok: true, results: [balanced, overdrive] });
+  } catch (err) {
+    api.sendBenchResult({ ok: false, error: String(err) });
+  }
 });

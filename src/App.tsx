@@ -122,13 +122,15 @@ export default function App() {
       setSessionState('connecting');
       setScreen('connecting');
 
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const longEdge = Math.max(window.screen.width, window.screen.height);
+      const shortEdge = Math.min(window.screen.width, window.screen.height);
+      const dpr = Math.min(3, window.devicePixelRatio || 1);
       const sess = new CyberLinkSession(host, {
         profile: settings.defaultStreamProfile,
         audio: settings.audio,
         allowRelay: settings.allowRemoteRelay,
-        maxWidth: Math.round(window.screen.width * dpr),
-        maxHeight: Math.round(window.screen.height * dpr),
+        maxWidth: Math.max(1920, Math.round(longEdge * dpr)),
+        maxHeight: Math.max(1080, Math.round(shortEdge * dpr)),
       });
       sessionRef.current = sess;
 
@@ -151,6 +153,11 @@ export default function App() {
             setScreen('devices');
           }
         }
+      });
+
+      sess.on('hostUrlUpdated', (nextUrl) => {
+        setActiveHost((prev) => (prev && prev.hostId === host.hostId ? { ...prev, url: nextUrl } : prev));
+        void refreshHosts();
       });
 
       sess.on('error', (err) => {

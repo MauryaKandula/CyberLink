@@ -1,21 +1,44 @@
-# CyberLink v1.1.0 Release Notes (Operation Phantom)
+# CyberLink v1.2.0 — OPERATION HYPERDRIVE
 
-## Highlights
-- **Pair Once, Connect Anytime (Opt-In Trusted Access):** Explicit per-device "Trust this device for persistent unattended access" checkbox on the Windows pairing approval modal (unchecked by default). Paired devices reconnect with one tap after fresh mutual HMAC authentication.
-- **Least-Privilege Defaults:** Newly paired devices now default to `['view', 'input', 'audio']` — clipboard, files, and power actions require explicit owner opt-in.
-- **Session TTL & CORS Hardening:** Enforced server-side session expiration (`session-expired`, default 24h) and replaced wildcard `*` CORS on `/api/host` and `/api/ice` with strict origin validation (same-origin, `capacitor://localhost`, and private RFC1918 LAN origins).
-- **LAN Discovery & Recovery:** Added `LanDiscoveryResponder` (UDP `47801`, secret-free unicast `cl.announce`), live `ONLINE` / `OFFLINE` host probing with RTT on `DevicesView`, and inline editing for **both** direct LAN IP/URL and optional Relay URL.
-- **Optional Outside-Home Internet Access:** Added owner-controlled **Internet Access (Relay)** and **Keep PC Awake** (`powerSaveBlocker`) toggles in Host Dashboard and client Settings. QR pairing codes automatically include the configured relay URL when Internet Access is enabled.
-- **Streaming & Adaptive Quality:** Added `AUTO` and `ULTRA` profiles (`auto`, `ghost`, `balanced`, `overdrive`, `ultra`, `saver`), hysteresis-based `AdaptiveQualityController`, H.264 Constrained Baseline profile ranking, real `encodeMs` / `qualityLimitationReason` / `framesDropped` host telemetry, and clean `videoTrack.onended` handling.
-- **Mobile Input & Battery Polish:** Pre-click coordinate flush before mouse button dispatch, configurable trackpad double-tap (`Double-Click` default with 0 ms delay vs `Right-Click` resolver), `backdrop-filter` suppression during active streaming, and `owner-denied` / `session-expired` error diagnostics.
-- **Bug & CI/CD Fixes:** Fixed `normalizeManualHostUrl` appending `:47800` to `wss://` URLs, fixed `host` `npm run lint` (`tsc --noEmit`) errors, escaped LAN URLs in host dashboard, fixed `.github/workflows/release.yml` Windows job to build root `dist/` before `host`, set `android:allowBackup="false"`, and removed hardcoded JDK path in `scripts/build-android.ps1`.
+**Performance Reconstruction • Connection Immortality • Pair-Once Trust**
 
-## Benchmarks (Loopback Simulation)
-- **100-cycle auth + negotiate stress test:** 100/100 passed — `min=1.53ms`, `median=2.29ms`, `p95=3.64ms`, `max=18.42ms`.
-- **Electron desktop capture smoke test (Intel Core Ultra 5 226V / Intel Arc 130V):** `1920x1080 @ 60fps`, `H264=true`, `sdpLen=4826`.
+---
 
-## Known Limitations & Remaining Validation
-- **Android APK/AAB Build:** Not rebuilt on this workstation because Node 24 (`@capacitor/cli` v9 requirement), JDK 21, Android SDK, and the authorized v1.0.0 signing keystore are not installed locally. Android sources are bumped to `versionCode 4` / `versionName "1.1.0"` and hardened for CI/release builds.
-- **Physical Device Testing:** Full 24-hour soak testing and physical end-to-end validation on the user's `RTX 3060 12GB` desktop (NVENC verification) + `Samsung Galaxy S24 Ultra` (S Pen, DeX, Wi-Fi ↔ mobile data handoff) remain pending.
-- **Code Signing:** Windows installer is unsigned unless a valid Authenticode certificate is supplied.
-- **UIPI / Secure Desktop:** `SendInput` cannot control elevated windows, UAC prompts, or the Windows lock screen.
+## Major Fixes & Improvements
+
+### 1. Sharp, Crisp, High-FPS Video (Fixed v1.1.0 Blurry/Laggy Stream)
+- **Fixed Portrait Phone Resolution Crusher:** Connecting from a portrait phone previously sent `maxWidth ≈ 768`, crushing a 1920×1080 desktop down to `768×480`. New `computeCaptureDimensions()` normalizes phone bounds to landscape and preserves native 16:9 / 16:10 (`1920×1200`) resolution 1:1.
+- **Fixed Static Desktop Self-Destruct (`AUTO` mode):** `AdaptiveQualityController` no longer downgrades on low VFR idle-desktop FPS. Added a 5-second warmup grace period and requires genuine congestion (packet loss, RTT spike, decode stall, jitter buffer buildup, or dropped frames) before stepping down.
+- **Instant High-Bitrate WebRTC Ramp-Up (`shared/sdpTuning.ts`):** Injects `b=AS`, `b=TIAS`, `x-google-min-bitrate`, `x-google-start-bitrate`, `x-google-max-bitrate`, and low-latency Opus (`minptime=10;useinbandfec=1`) on **both** outgoing offer and incoming answer. Sets `scaleResolutionDownBy: 1`, `networkPriority: 'high'`, and `contentHint: 'detail'` for crisp IDE/browser text.
+- **Fixed Electron WGC Crash:** Removed `AllowWgcScreenCapturer` after real Electron 35.7.5 runtime testing caught a fatal Chromium CHECK crash (`wgc_capture_session.cc:110`).
+- **Updated Hyperdrive Profiles:** `AUTO` (up to 1080p60, 20 Mbps), `GHOST` (720p60, 6 Mbps), `BALANCED` (1080p60, 20 Mbps), `HYPERDRIVE` (`overdrive`, 1080p120, 35 Mbps), `ULTRA` (1440p60, 45 Mbps), `MOBILE DATA` (`saver`, 720p30, 2.5 Mbps).
+
+### 2. Connection Immortality (Survives Wi-Fi Drops, Breaks & Restarts)
+- **Dead-Socket Watchdog (<4.5s Detection):** Added application-level signaling `ping`/`pong` + `ctrl` pong watchdog + server-side 10s WS ping liveness reaper so half-open Wi-Fi drops never hang for 60 seconds.
+- **Immortal Auto-Reconnect:** Removed the 55-second permanent death cap (`MAX_RECONNECT_ATTEMPTS = 10`). Transient drops now stay in recoverable `reconnecting` state (fast backoff → calm 12s poll) with permanent `online`/`offline`/`visibilitychange`/`appStateChange` listeners and a manual **`Retry`** pill.
+- **Same-Device Session Replacement:** Rapid Wi-Fi reconnects now replace any stale session from the same authenticated `deviceId` instead of exhausting `MAX_CONCURRENT_SESSIONS`.
+- **Automatic DHCP IP Healing:** Native Android `LanDiscoveryPlugin` broadcasts on UDP `47801` to automatically relocate your PC if its local IP changed.
+- **Automatic Relay → Direct LAN Upgrade:** Returning from mobile data to home Wi-Fi probes Direct LAN and transparently upgrades off the relay.
+
+### 3. Pair Once, Connect Anytime (Fixed Repeated Approval Loop)
+- **Fixed Host Approval Modal Trap:** Previously, if a phone paired without checking unattended trust, every subsequent `session` approval hid the checkbox and ignored `grantUnattended`. Both `pair` and `session` prompts now offer **`Trust & Allow`**, **`Allow Once`**, and **`Deny`** (still opt-in, disabled by default, immediately revocable).
+- **AndroidKeyStore Encrypted Vault (`SecureVaultPlugin`):** Device secrets are now encrypted at rest using hardware-backed `AES-256-GCM` with seamless one-way migration from `@capacitor/preferences` and automatic `deviceId` recovery.
+- **Windows Approval Notifications & Foreground Focus:** Incoming requests trigger a native Windows notification and reliably bring the approval modal forward.
+
+### 4. Zero-Lag Input & Native Android Optimizations
+- **Zero-Reflow `pointermove`:** `SessionView` caches video & surface rects via `ResizeObserver` instead of calling `getBoundingClientRect()` on every pointer move.
+- **250 Hz Coalescing:** Lowered pointer coalescing window to `4 ms` and tightened SCTP file buffer high-water mark (`64 KiB`) so bulk transfers never starve mouse/keyboard input.
+- **Win32 `SendInput` Hot Path:** Reuses pre-allocated single-event buffers and caches `GetSystemMetrics` virtual desktop bounds (invalidated on `display-metrics-changed`).
+- **Stopped 2s Tray Rebuild Storm & `nvidia-smi` Loop:** Stats ticks no longer rebuild the native Win32 Tray menu every 2 seconds; `telemetry.ts` caches `ENOENT` permanently on non-NVIDIA systems and rate-limits `nvidia-smi` to 5s.
+- **Android 120 Hz & WebView Priority:** `MainActivity` unlocks peak refresh rate matching panel resolution (e.g. 120 Hz on Galaxy S24 Ultra), enables short-edge cutout fullscreen, and sets `RENDERER_PRIORITY_IMPORTANT`.
+
+### 5. Additional Fixes
+- Fixed HTTP `HEAD` support for static files served by CyberLink Host (e.g. sideload APK downloads).
+- Added honest host encoder (`ENC`, HW/SW, `encodeMs`, `Limit`) alongside Android decoder (`DEC`) in the Stats HUD.
+- Fixed stale `1.0.0` APK reference in `README.md`.
+
+---
+
+## Upgrade Notes
+- **Preserves Paired Devices & Config:** Upgrading from `v1.1.0` keeps your Windows host identity, DPAPI-encrypted devices, settings, and Android saved hosts intact (`SecureVault` migrates automatically).
+- **Security:** `DEFAULT_PERMISSIONS` remains least-privilege `['view', 'input', 'audio']`; unattended access remains opt-in per device.

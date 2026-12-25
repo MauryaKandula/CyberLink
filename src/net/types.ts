@@ -33,7 +33,8 @@ export type SessionState =
   | 'awaiting-approval'   // host owner must click Allow on the PC
   | 'negotiating'         // SDP/ICE exchange
   | 'streaming'           // media + data channels up
-  | 'reconnecting'        // transient failure, auto-retrying with backoff
+  | 'degraded'            // link hiccup detected, probing / ICE-restarting
+  | 'reconnecting'        // transient failure, auto-retrying (immortal by default)
   | 'failed'              // terminal: see SessionError
   | 'ended';              // closed by user or host
 
@@ -58,6 +59,11 @@ export interface LiveStats {
   codec: string | null;            // e.g. "H264", "VP9"
   decoderImpl: string | null;      // e.g. "MediaCodec" / "ExternalDecoder" / "libvpx"
   powerEfficientDecoder: boolean | null;
+  encoderImpl?: string | null;
+  powerEfficientEncoder?: boolean | null;
+  encodeMs?: number | null;
+  qualityLimitationReason?: string | null;
+  hostFps?: number | null;
   candidateType: string | null;    // host | srflx | relay
   path: TransportPath;
   inputRttMs: number | null;       // ctrl channel ping/pong round trip
@@ -72,6 +78,8 @@ export interface SessionOptions {
   /** Optional cap to the client display size (device pixels). */
   maxWidth?: number;
   maxHeight?: number;
+  /** Max automatic reconnect attempts for transient drops. Default: Infinity (Connection Immortality). */
+  maxReconnectAttempts?: number;
 }
 
 export interface SessionEvents {
@@ -85,6 +93,7 @@ export interface SessionEvents {
   profile: StreamProfileId;
   stats: LiveStats;
   denied: string;
+  hostUrlUpdated: string;
   fileProgress: { id: string; name: string; sent: number; total: number; done: boolean; error?: string };
 }
 
@@ -111,8 +120,10 @@ export interface ICyberLinkSession {
   readonly host: SavedHost;
   readonly state: SessionState;
   readonly path: TransportPath | null;
+  readonly reconnectAttempt: number;
   on<K extends keyof SessionEvents>(ev: K, fn: (payload: SessionEvents[K]) => void): () => void;
   connect(): void;
+  retryNow(): void;
   disconnect(reason?: string): void;
 
   // input (no-ops unless streaming and permitted)

@@ -141,6 +141,27 @@ export function SessionView({
   const scrollAccumRef = useRef({ x: 0, y: 0 });
   const edgeSwipeStartYRef = useRef<number | null>(null);
 
+  // Cached rects for zero-reflow pointermove & pinch/pan coordinate mapping
+  const videoRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null);
+  const baseVideoRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null);
+  const surfaceSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const refreshCachedRects = () => {
+    const v = videoRef.current;
+    if (v) {
+      const r = v.getBoundingClientRect();
+      videoRectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height };
+      const tf = transformRef.current;
+      if (tf.scale <= 1.01) {
+        baseVideoRectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height };
+      }
+    }
+    const s = surfaceRef.current;
+    if (s) {
+      const sr = s.getBoundingClientRect();
+      surfaceSizeRef.current = { width: sr.width, height: sr.height };
+    }
+  };
+
   // Pinch-zoom & pan transform state (CSS transform-origin: 0 0)
   const isZoomedRef = useRef(false);
   const transformRef = useRef({ scale: 1, tx: 0, ty: 0 });
@@ -154,16 +175,27 @@ export function SessionView({
     if (clampedScale <= 1.01) {
       nextTx = 0;
       nextTy = 0;
-    } else if (surfaceRef.current) {
-      const rect = surfaceRef.current.getBoundingClientRect();
-      const minX = rect.width * (1 - clampedScale);
-      const minY = rect.height * (1 - clampedScale);
+    } else if (surfaceSizeRef.current.width > 0) {
+      const sw = surfaceSizeRef.current.width;
+      const sh = surfaceSizeRef.current.height;
+      const minX = sw * (1 - clampedScale);
+      const minY = sh * (1 - clampedScale);
       nextTx = Math.max(minX, Math.min(0, nextTx));
       nextTy = Math.max(minY, Math.min(0, nextTy));
     }
     transformRef.current = { scale: clampedScale, tx: nextTx, ty: nextTy };
     if (el) {
       el.style.transform = `translate3d(${nextTx}px, ${nextTy}px, 0) scale(${clampedScale})`;
+    }
+    // Derive transformed video rect mathematically (zero synchronous DOM reflow during pinch/pan!)
+    const base = baseVideoRectRef.current;
+    if (base) {
+      videoRectRef.current = {
+        left: nextTx + base.left * clampedScale,
+        top: nextTy + base.top * clampedScale,
+        width: base.width * clampedScale,
+        height: base.height * clampedScale,
+      };
     }
     const zoomedNow = clampedScale > 1.02;
     if (zoomedNow !== isZoomedRef.current) {
@@ -192,7 +224,7 @@ export function SessionView({
     };
   }, [overlay]);
 
-  // Attach MediaStream to <video>
+  // Attach MediaStream to <video> and keep cached rects fresh via ResizeObserver
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
@@ -202,7 +234,26 @@ export function SessionView({
     if (stream) {
       v.play().catch(() => {});
     }
+    refreshCachedRects();
   }, [stream]);
+
+  useEffect(() => {
+    refreshCachedRects();
+    const onResize = () => refreshCachedRects();
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => refreshCachedRects());
+      if (surfaceRef.current) ro.observe(surfaceRef.current);
+      if (videoRef.current) ro.observe(videoRef.current);
+    }
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+      ro?.disconnect();
+    };
+  }, []);
 
   // Streaming lifecycle: data-streaming, KeepAwake, StatusBar, Orientation, Fullscreen
   useEffect(() => {
@@ -305,10 +356,15 @@ export function SessionView({
   const mapPoint = (clientX: number, clientY: number) => {
     const v = videoRef.current;
     if (!v) return null;
+    if (!videoRectRef.current) {
+      refreshCachedRects();
+    }
+    const rect = videoRectRef.current;
+    if (!rect) return null;
     return mapLetterboxedPoint(
       clientX,
       clientY,
-      v.getBoundingClientRect(),
+      rect,
       v.videoWidth,
       v.videoHeight
     );
@@ -608,7 +664,7 @@ export function SessionView({
                 lastTapRef.current = null;
                 session.click('left');
                 playUiFeedback('click');
-              }, 180);
+              }, 150);
             }
           } else {
             if (inputModeRef.current === 'direct' && tracked) {
@@ -691,14 +747,30 @@ export function SessionView({
           playsInline
           autoPlay
           muted
+          onLoadedMetadata={() => refreshCachedRects()}
           className="w-full h-full object-contain pointer-events-none"
         />
       </div>
 
-      {/* Reconnecting banner */}
-      {sessionState === 'reconnecting' && (
-        <div className="fixed top-3 right-3 z-30 cl-glass rounded-xl px-3 py-1.5 text-xs font-medium text-[var(--cl-amber)] border border-[rgba(255,176,32,0.35)]">
-          Reconnecting…
+      {/* Degraded / Reconnecting banner with instant manual retry */}
+      {(sessionState === 'reconnecting' || sessionState === 'degraded') && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          className="fixed top-3 right-3 z-30 cl-glass rounded-xl px-3 py-1.5 flex items-center gap-2 text-xs font-medium text-[var(--cl-amber)] border border-[rgba(255,176,32,0.35)]"
+        >
+          <span>
+            {sessionState === 'degraded' ? 'Link degraded…' : 'Reconnecting…'}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              playUiFeedback('click');
+              session.retryNow();
+            }}
+            className="cl-btn px-2 py-0.5 rounded-lg bg-[rgba(255,176,32,0.2)] text-[var(--cl-text)] text-[10px] font-mono uppercase tracking-wider"
+          >
+            Retry
+          </button>
         </div>
       )}
 

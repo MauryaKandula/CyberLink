@@ -18,6 +18,7 @@ function makeStats(overrides: Partial<LiveStats> = {}): LiveStats {
     codec: 'H264',
     decoderImpl: 'MediaCodec',
     powerEfficientDecoder: true,
+    qualityLimitationReason: 'none',
     candidateType: 'host',
     path: 'direct',
     inputRttMs: 10,
@@ -25,37 +26,63 @@ function makeStats(overrides: Partial<LiveStats> = {}): LiveStats {
   };
 }
 
-test('AdaptiveQualityController: ignores transient spikes and downgrades only after sustained degradation', () => {
+test('AdaptiveQualityController: static desktop low FPS (VFR) NEVER downgrades', () => {
   const ctrl = new AdaptiveQualityController({
     initialProfile: 'balanced',
     allowOverdrive: true,
     downgradeAfterSamples: 3,
     upgradeAfterSamples: 4,
     cooldownAfterDowngradeMs: 10_000,
+    warmupMs: 2_000,
   });
 
-  // Brief 2-second packet loss spike must NOT downgrade
-  assert.equal(ctrl.observe(makeStats({ packetLossPct: 5 }), 1000), null);
-  assert.equal(ctrl.observe(makeStats({ packetLossPct: 5 }), 2000), null);
-  assert.equal(ctrl.observe(makeStats({ packetLossPct: 0 }), 3000), null);
+  // Prime start clock + pass warmup
+  assert.equal(ctrl.observe(makeStats({ fps: 3 }), 1000), null);
+  for (let t = 3000; t <= 12000; t += 1000) {
+    assert.equal(ctrl.observe(makeStats({ fps: 4, packetLossPct: 0, rttMs: 8, decodeMs: 3 }), t), null);
+  }
+  assert.equal(ctrl.currentProfile, 'balanced');
+});
+
+test('AdaptiveQualityController: ignores warmup & transient spikes, downgrades only on sustained congestion', () => {
+  const ctrl = new AdaptiveQualityController({
+    initialProfile: 'balanced',
+    allowOverdrive: true,
+    downgradeAfterSamples: 3,
+    upgradeAfterSamples: 4,
+    cooldownAfterDowngradeMs: 10_000,
+    warmupMs: 5_000,
+  });
+
+  // Warmup period suppresses premature downgrades
+  assert.equal(ctrl.observe(makeStats({ packetLossPct: 6 }), 1000), null);
+  assert.equal(ctrl.observe(makeStats({ packetLossPct: 6 }), 2000), null);
+  assert.equal(ctrl.observe(makeStats({ packetLossPct: 6 }), 3000), null);
+  assert.equal(ctrl.observe(makeStats({ packetLossPct: 6 }), 4000), null);
   assert.equal(ctrl.currentProfile, 'balanced');
 
-  // Sustained 3-second degradation DOES downgrade: balanced -> ghost
-  assert.equal(ctrl.observe(makeStats({ rttMs: 180 }), 4000), null);
-  assert.equal(ctrl.observe(makeStats({ rttMs: 180 }), 5000), null);
-  assert.equal(ctrl.observe(makeStats({ rttMs: 180 }), 6000), 'ghost');
+  // Brief 2-second packet loss spike after warmup must NOT downgrade
+  assert.equal(ctrl.observe(makeStats({ packetLossPct: 5 }), 7000), null);
+  assert.equal(ctrl.observe(makeStats({ packetLossPct: 5 }), 8000), null);
+  assert.equal(ctrl.observe(makeStats({ packetLossPct: 0 }), 9000), null);
+  assert.equal(ctrl.currentProfile, 'balanced');
+
+  // Sustained 3-second RTT degradation DOES downgrade: balanced -> ghost
+  assert.equal(ctrl.observe(makeStats({ rttMs: 180 }), 10000), null);
+  assert.equal(ctrl.observe(makeStats({ rttMs: 180 }), 11000), null);
+  assert.equal(ctrl.observe(makeStats({ rttMs: 180 }), 12000), 'ghost');
   assert.equal(ctrl.currentProfile, 'ghost');
 
-  // Further degradation: ghost -> saver
-  assert.equal(ctrl.observe(makeStats({ decodeMs: 30 }), 7000), null);
-  assert.equal(ctrl.observe(makeStats({ decodeMs: 30 }), 8000), null);
-  assert.equal(ctrl.observe(makeStats({ decodeMs: 30 }), 9000), 'saver');
+  // Further decode stall degradation (after post-step warmup): ghost -> saver
+  assert.equal(ctrl.observe(makeStats({ decodeMs: 30 }), 18000), null);
+  assert.equal(ctrl.observe(makeStats({ decodeMs: 30 }), 19000), null);
+  assert.equal(ctrl.observe(makeStats({ decodeMs: 30 }), 20000), 'saver');
   assert.equal(ctrl.currentProfile, 'saver');
 
   // Floor holds at saver
-  assert.equal(ctrl.observe(makeStats({ packetLossPct: 10 }), 10_000), null);
-  assert.equal(ctrl.observe(makeStats({ packetLossPct: 10 }), 11_000), null);
-  assert.equal(ctrl.observe(makeStats({ packetLossPct: 10 }), 12_000), null);
+  assert.equal(ctrl.observe(makeStats({ packetLossPct: 10 }), 26000), null);
+  assert.equal(ctrl.observe(makeStats({ packetLossPct: 10 }), 27000), null);
+  assert.equal(ctrl.observe(makeStats({ packetLossPct: 10 }), 28000), null);
   assert.equal(ctrl.currentProfile, 'saver');
 });
 
@@ -66,6 +93,7 @@ test('AdaptiveQualityController: respects cooldown before stepping back up', () 
     downgradeAfterSamples: 2,
     upgradeAfterSamples: 3,
     cooldownAfterDowngradeMs: 15_000,
+    warmupMs: 0,
   });
 
   // Downgrade at t=2000

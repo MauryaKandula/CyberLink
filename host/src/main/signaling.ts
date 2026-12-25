@@ -132,6 +132,7 @@ export class SignalingCore extends EventEmitter {
   private httpServer: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private boundPort = 0;
+  private wsHeartbeatTimer: NodeJS.Timeout | null = null;
 
   private pairSecret: Uint8Array | null = null;
   private pairCode: string | null = null;
@@ -151,7 +152,7 @@ export class SignalingCore extends EventEmitter {
     this.store = opts.store;
     this.approver = opts.approver;
     this.webRoot = opts.webRoot ?? null;
-    this.hostVersion = opts.hostVersion ?? '1.1.0';
+    this.hostVersion = opts.hostVersion ?? '1.2.0';
     this.sessionTtlMs = opts.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
     this.maxConnectionsPerIpPerMinute = opts.maxConnectionsPerIpPerMinute ?? 30;
     this.iceServers = opts.iceServers ?? [
@@ -288,10 +289,39 @@ export class SignalingCore extends EventEmitter {
     this.boundPort = typeof addr === 'object' && addr ? addr.port : port;
     this.httpServer = server;
     this.wss = wss;
+
+    // Server-side WS ping/pong liveness reaper to clean up half-open Wi-Fi sockets promptly
+    const alive = new WeakMap<WebSocket, number>();
+    wss.on('connection', (ws: WebSocket) => {
+      alive.set(ws, Date.now());
+      ws.on('pong', () => alive.set(ws, Date.now()));
+      ws.on('message', () => alive.set(ws, Date.now()));
+    });
+    if (this.wsHeartbeatTimer) clearInterval(this.wsHeartbeatTimer);
+    this.wsHeartbeatTimer = setInterval(() => {
+      if (!this.wss) return;
+      const now = Date.now();
+      for (const client of this.wss.clients) {
+        const last = alive.get(client) ?? now;
+        if (now - last > 25_000) {
+          try { client.terminate(); } catch { /* ignore */ }
+          continue;
+        }
+        if (client.readyState === client.OPEN) {
+          try { client.ping(); } catch { /* ignore */ }
+        }
+      }
+    }, 10_000);
+    if (typeof this.wsHeartbeatTimer.unref === 'function') this.wsHeartbeatTimer.unref();
+
     return this.boundPort;
   }
 
   async close(): Promise<void> {
+    if (this.wsHeartbeatTimer) {
+      clearInterval(this.wsHeartbeatTimer);
+      this.wsHeartbeatTimer = null;
+    }
     this.kickAll('server-shutdown');
     if (this.wss) {
       for (const client of this.wss.clients) {
@@ -368,8 +398,8 @@ export class SignalingCore extends EventEmitter {
       return;
     }
 
-    if (method === 'GET' && this.webRoot) {
-      this.serveStatic(urlPath, res);
+    if ((method === 'GET' || method === 'HEAD') && this.webRoot) {
+      this.serveStatic(urlPath, res, method === 'HEAD');
       return;
     }
 
@@ -377,7 +407,7 @@ export class SignalingCore extends EventEmitter {
     res.end(JSON.stringify({ error: 'Not found' }));
   }
 
-  private serveStatic(urlPath: string, res: http.ServerResponse): void {
+  private serveStatic(urlPath: string, res: http.ServerResponse, headOnly = false): void {
     if (!this.webRoot || !fs.existsSync(this.webRoot)) {
       res.writeHead(404);
       res.end('Web client bundle not found');
@@ -403,9 +433,17 @@ export class SignalingCore extends EventEmitter {
       return;
     }
 
+    const stat = fs.statSync(filePath);
     const ext = path.extname(filePath).toLowerCase();
     const mime = MIME_TYPES[ext] ?? 'application/octet-stream';
-    res.writeHead(200, { 'Content-Type': mime });
+    res.writeHead(200, {
+      'Content-Type': mime,
+      'Content-Length': String(stat.size),
+    });
+    if (headOnly) {
+      res.end();
+      return;
+    }
     fs.createReadStream(filePath).pipe(res);
   }
 
@@ -499,6 +537,13 @@ export class SignalingCore extends EventEmitter {
       if (!msg || typeof msg !== 'object' || typeof (msg as { t?: unknown }).t !== 'string') {
         closed = true;
         socket.close(1008, 'invalid-message');
+        return;
+      }
+
+      // ── 0. Application-level signaling heartbeat (dead-socket detection) ──
+      if (msg.t === 'ping') {
+        const ts = typeof (msg as { ts?: unknown }).ts === 'number' ? (msg as { ts: number }).ts : Date.now();
+        sendSignal({ t: 'pong', ts });
         return;
       }
 
@@ -671,13 +716,25 @@ export class SignalingCore extends EventEmitter {
             failAndClose({ t: 'auth.fail', reason: 'owner-denied' });
             return;
           }
+          if (decision.grantUnattended) {
+            this.store.updateSettings({ allowUnattended: true });
+            this.store.updateDevice(freshDevice.deviceId, { unattended: true });
+            this.emit('devicesChanged', this.store.listDevices());
+          }
         }
 
-        // Re-check device & concurrent session limit
+        // Re-check device wasn't revoked mid-approval
         const latestDevice = this.store.getDevice(freshDevice.deviceId);
         if (!latestDevice) {
           failAndClose({ t: 'auth.fail', reason: 'unknown-device' });
           return;
+        }
+        // Replace any stale/half-open previous session from the exact same authenticated device
+        // so rapid Wi-Fi reconnects never exhaust MAX_CONCURRENT_SESSIONS.
+        for (const existing of Array.from(this.sessions.values())) {
+          if (existing.info.deviceId === latestDevice.deviceId) {
+            existing.info.end('replaced-by-reconnect');
+          }
         }
         if (this.sessions.size >= MAX_CONCURRENT_SESSIONS) {
           failAndClose({ t: 'auth.fail', reason: 'max-sessions' });

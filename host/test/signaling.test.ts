@@ -248,6 +248,14 @@ test('SignalingCore: full pair + auth + sealed offer exchange and negative secur
     const lanHostRes = await fetch(`${baseUrl}/api/host`, { headers: { Origin: 'http://192.168.1.50:47800' } });
     assert.equal(lanHostRes.status, 200);
     assert.equal(lanHostRes.headers.get('access-control-allow-origin'), 'http://192.168.1.50:47800');
+
+    // 11. Application-level ping/pong heartbeat
+    const cPing = await connectClient(wsUrl);
+    cPing.ws.send(JSON.stringify({ t: 'ping', ts: 12345 }));
+    const pong = await cPing.next();
+    assert.equal(pong.t, 'pong');
+    if (pong.t === 'pong') assert.equal(pong.ts, 12345);
+    cPing.close();
   } finally {
     await core.close();
   }

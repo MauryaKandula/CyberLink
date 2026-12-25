@@ -48,12 +48,18 @@ import type {
   StreamStatsSnapshot,
 } from './types';
 
-// Chromium flags for low-latency desktop capture & hardware H.264 encoding
+// Chromium flags for ultra-low-latency WGC desktop capture & hardware H.264 encoding (NVENC/QSV/AMF)
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-zero-copy');
+app.commandLine.appendSwitch('disable-gpu-vsync');
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
 app.commandLine.appendSwitch('webrtc-max-cpu-consumption-percentage', '100');
+app.commandLine.appendSwitch(
+  'enable-features',
+  'MediaFoundationD3D11VideoCapture,WebRtcAllowH264Receive,MediaFoundationClearPlayback',
+);
 
 app.setAppUserModelId('dev.cyberlink.host');
 
@@ -130,15 +136,23 @@ interface RuntimeSession {
   files: FileReceiver;
 }
 
+const isSmokeMode = process.argv.includes('--smoke-capture');
+const isBenchMode = process.argv.includes('--bench-loopback');
+const isEphemeralTestMode = isSmokeMode || isBenchMode;
+
 async function main(): Promise<void> {
-  if (!app.requestSingleInstanceLock()) {
+  if (!isEphemeralTestMode && !app.requestSingleInstanceLock()) {
     app.quit();
     return;
   }
 
   await app.whenReady();
 
-  const store = new FileHostStore(app.getPath('userData'), createSafeStorageProtector(safeStorage));
+  const userDataArg = isEphemeralTestMode
+    ? process.argv.find((a) => a.startsWith('--user-data-dir='))
+    : undefined;
+  const userDataDir = userDataArg ? userDataArg.slice('--user-data-dir='.length) : app.getPath('userData');
+  const store = new FileHostStore(userDataDir, createSafeStorageProtector(safeStorage));
   const inputInjector: InputInjector = createInputInjector({ log: (...a) => console.log(...a) });
   const telemetry = new TelemetrySampler();
 
@@ -173,7 +187,17 @@ async function main(): Promise<void> {
           pendingApproval.resolve(false);
         }
         pendingApproval = { req, resolve };
+        new Notification({
+          title: req.kind === 'pair' ? 'CyberLink Pairing Request' : 'CyberLink Connection Request',
+          body: `${req.deviceName} (${req.platform}) wants to connect. Open dashboard to allow or trust.`,
+        }).show();
         showDashboard();
+        if (dashboardWin && !dashboardWin.isDestroyed()) {
+          dashboardWin.setAlwaysOnTop(true);
+          dashboardWin.focus();
+          dashboardWin.setAlwaysOnTop(false);
+          dashboardWin.flashFrame(true);
+        }
         broadcastSnapshot();
       });
     },
@@ -234,10 +258,14 @@ async function main(): Promise<void> {
     };
   }
 
-  function broadcastSnapshot(): void {
+  function broadcastDashboardOnly(): void {
     if (dashboardWin && !dashboardWin.isDestroyed() && dashboardWin.isVisible()) {
       dashboardWin.webContents.send('host:stateUpdate', buildSnapshot());
     }
+  }
+
+  function broadcastSnapshot(): void {
+    broadcastDashboardOnly();
     updateTrayMenu();
     updateOverlayWindow();
   }
@@ -277,6 +305,7 @@ async function main(): Promise<void> {
       show: false,
       width: 320,
       height: 240,
+      paintWhenInitiallyHidden: true,
       webPreferences: {
         preload: path.join(__dirname, '..', 'preload', 'capture.js'),
         contextIsolation: true,
@@ -462,6 +491,8 @@ async function main(): Promise<void> {
         audio: wantAudio,
         maxWidth: body.maxWidth,
         maxHeight: body.maxHeight,
+        monitorWidth: mon?.physicalBounds.width,
+        monitorHeight: mon?.physicalBounds.height,
         iceServers: buildIceServers(store.getSettings()),
       };
       if (cap.webContents.isLoading()) {
@@ -588,7 +619,13 @@ async function main(): Promise<void> {
         if (mon && captureWin && !captureWin.isDestroyed()) {
           rs.monitorId = mon.id;
           rs.monitorBounds = mon.physicalBounds;
-          captureWin.webContents.send('capture:monitor', sessionId, mon.sourceId);
+          captureWin.webContents.send(
+            'capture:monitor',
+            sessionId,
+            mon.sourceId,
+            mon.physicalBounds.width,
+            mon.physicalBounds.height,
+          );
           sendCtrl(sessionId, { k: 'monitor', id: mon.id });
           broadcastSnapshot();
         }
@@ -646,7 +683,8 @@ async function main(): Promise<void> {
     const rs = runtimeSessions.get(sessionId);
     if (!rs) return;
     rs.stats = stats;
-    broadcastSnapshot();
+    // Update dashboard only — avoid rebuilding native Win32 Tray Menu every 2s!
+    broadcastDashboardOnly();
   });
 
   ipcMain.on('capture:log', (_e, msg: string) => {
@@ -690,6 +728,9 @@ async function main(): Promise<void> {
     return next;
   });
   ipcMain.handle('host:updateDevice', (_e, deviceId: string, patch: Partial<Pick<PublicDevice, 'name' | 'perms' | 'unattended'>>) => {
+    if (patch.unattended === true) {
+      store.updateSettings({ allowUnattended: true });
+    }
     const updated = store.updateDevice(deviceId, patch);
     if (updated) {
       for (const rs of runtimeSessions.values()) {
@@ -776,30 +817,83 @@ async function main(): Promise<void> {
     }
   }, 1000);
 
+  // Invalidate cached Win32 display metrics when monitors change resolution/layout
+  const onDisplayChanged = () => {
+    inputInjector.invalidateMetrics?.();
+    void listHostMonitors().then((m) => {
+      cachedMonitors = m;
+    }).catch(() => {});
+  };
+  screen.on('display-metrics-changed', onDisplayChanged);
+  screen.on('display-added', onDisplayChanged);
+  screen.on('display-removed', onDisplayChanged);
+
   // ── Start server, relay, tray, shortcut, dashboard ──
   const settings = store.getSettings();
-  const boundPort = await signaling.listen(settings.port, '0.0.0.0');
+  const listenPort = isEphemeralTestMode ? 0 : settings.port;
+  const boundPort = await signaling.listen(listenPort, '0.0.0.0');
   console.log(`[cyberlink-host] Signaling listening on 0.0.0.0:${boundPort}`);
-  const discPort = await discovery.start();
+  const discPort = isEphemeralTestMode ? 0 : await discovery.start();
   if (discPort > 0) {
     console.log(`[cyberlink-host] LAN discovery listening on UDP 0.0.0.0:${discPort}`);
   }
-  applyKeepAwake(settings.keepAwake);
-  if (settings.internetAccessEnabled && settings.relayUrl) {
+  applyKeepAwake(isEphemeralTestMode ? false : settings.keepAwake);
+  if (!isEphemeralTestMode && settings.internetAccessEnabled && settings.relayUrl) {
     relay.configure(settings.relayUrl);
   }
 
-  tray = new Tray(resolveTrayIcon());
-  tray.on('double-click', () => showDashboard());
-  updateTrayMenu();
-
-  globalShortcut.register('CommandOrControl+Alt+Shift+X', () => {
-    disconnectAll('emergency-hotkey');
-  });
+  if (!isEphemeralTestMode) {
+    tray = new Tray(resolveTrayIcon());
+    tray.on('double-click', () => showDashboard());
+    updateTrayMenu();
+    globalShortcut.register('CommandOrControl+Alt+Shift+X', () => {
+      disconnectAll('emergency-hotkey');
+    });
+  }
 
   ensureCaptureWindow();
 
-  if (process.argv.includes('--smoke-capture')) {
+  if (isBenchMode) {
+    const outArg = process.argv.find((a) => a.startsWith('--bench-out='));
+    const outPath = outArg ? outArg.slice('--bench-out='.length) : path.join(os.tmpdir(), 'cyberlink-bench.json');
+    const durArg = process.argv.find((a) => a.startsWith('--bench-sec='));
+    const durationSec = durArg ? Math.max(3, Math.min(180, Number(durArg.slice('--bench-sec='.length)) || 5)) : 5;
+    const gpu = app.getGPUFeatureStatus();
+    cachedMonitors = await listHostMonitors();
+    const mon = cachedMonitors.find((m) => m.primary) ?? cachedMonitors[0];
+    const cap = ensureCaptureWindow();
+    ipcMain.once('capture:benchResult', (_e, res) => {
+      const payload = JSON.stringify({
+        version: app.getVersion(),
+        electron: process.versions.electron,
+        chrome: process.versions.chrome,
+        monitor: mon ? { width: mon.physicalBounds.width, height: mon.physicalBounds.height } : null,
+        gpu,
+        durationSec,
+        data: res,
+      }, null, 2);
+      try { fs.writeFileSync(outPath, payload, 'utf8'); } catch { /* ignore */ }
+      console.log(payload);
+      isQuitting = true;
+      app.exit(res?.ok ? 0 : 1);
+    });
+    const req = {
+      sourceId: mon?.sourceId ?? 'screen:0:0',
+      monitorWidth: mon?.physicalBounds.width ?? 1920,
+      monitorHeight: mon?.physicalBounds.height ?? 1080,
+      durationSec,
+    };
+    if (cap.webContents.isLoading()) {
+      cap.webContents.once('did-finish-load', () => cap.webContents.send('capture:benchLoopback', req));
+    } else {
+      cap.webContents.send('capture:benchLoopback', req);
+    }
+    setTimeout(() => {
+      console.error('[bench] Timeout');
+      isQuitting = true;
+      app.exit(1);
+    }, (durationSec * 2 + 25) * 1000);
+  } else if (isSmokeMode) {
     // Automated smoke test: acquire desktop stream & create H264 offer, then exit cleanly
     cachedMonitors = await listHostMonitors();
     const mon = cachedMonitors.find((m) => m.primary) ?? cachedMonitors[0];
@@ -820,6 +914,8 @@ async function main(): Promise<void> {
       sourceId: mon?.sourceId ?? 'screen:0:0',
       profile: 'balanced' as StreamProfileId,
       audio: false,
+      monitorWidth: mon?.physicalBounds.width,
+      monitorHeight: mon?.physicalBounds.height,
       iceServers: ICE_SERVERS,
     };
     if (cap.webContents.isLoading()) {

@@ -1,6 +1,6 @@
 {
   "name": "cyberlink-host",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "CyberLink Host — authorized personal remote access server for Windows 10/11",
   "main": "dist/main/index.js",
   "private": true,

@@ -12,7 +12,7 @@ import {
   Clock,
   Globe,
 } from 'lucide-react';
-import { normalizeManualHostUrl, probeHostEndpoint, type HostProbeResult } from '../net';
+import { discoverLanHosts, normalizeManualHostUrl, probeHostEndpoint, type HostProbeResult } from '../net';
 import type { SavedHost } from '../net/types';
 import { playUiFeedback } from '../utils/feedback';
 import { usePWAInstall } from '../utils/usePWAInstall';
@@ -82,18 +82,29 @@ export function DevicesView({
     if (list.length === 0) return;
     setProbing(true);
     try {
-      const results = await Promise.all(
-        list.map(async (h) => [h.hostId, await probeHostEndpoint(h.url, 1500)] as const)
-      );
-      setProbes((prev) => {
-        const next = { ...prev };
-        for (const [id, r] of results) next[id] = r;
-        return next;
-      });
+      const [probeEntries, discovered] = await Promise.all([
+        Promise.all(list.map(async (h) => [h.hostId, await probeHostEndpoint(h.url, 1500)] as const)),
+        discoverLanHosts(450),
+      ]);
+      const nextMap: Record<string, HostProbeResult> = {};
+      for (const [id, r] of probeEntries) nextMap[id] = r;
+
+      // DHCP IP healing: if a saved host is offline at its old IP, adopt the newly announced LAN URL
+      if (onUpdateEndpoints && discovered.length > 0) {
+        for (const h of list) {
+          const match = discovered.find((d) => d.hostId === h.hostId);
+          if (match && !nextMap[h.hostId]?.online && match.url !== h.url) {
+            onUpdateEndpoints(h, { url: match.url });
+            nextMap[h.hostId] = await probeHostEndpoint(match.url, 1200);
+          }
+        }
+      }
+
+      setProbes((prev) => ({ ...prev, ...nextMap }));
     } finally {
       setProbing(false);
     }
-  }, []);
+  }, [onUpdateEndpoints]);
 
   useEffect(() => {
     void runProbes(hosts);

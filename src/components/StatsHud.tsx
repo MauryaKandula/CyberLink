@@ -77,6 +77,16 @@ export function StatsHud({ session }: StatsHudProps) {
         <span>Loss {loss}</span>
         <span>JBuf {jbuf}</span>
         <span>Dec {dec}</span>
+        {stats?.encoderImpl && (
+          <span>
+            Enc {stats.encoderImpl}
+            {stats.powerEfficientEncoder ? ' (HW)' : ''}
+            {stats.encodeMs != null ? ` ${stats.encodeMs.toFixed(1)}ms` : ''}
+          </span>
+        )}
+        {stats?.qualityLimitationReason && stats.qualityLimitationReason !== 'none' && (
+          <span className="text-[var(--cl-amber)]">Lim {stats.qualityLimitationReason}</span>
+        )}
         {telemetry && (
           <>
             <span>CPU {Math.round(telemetry.cpuPercent)}%</span>

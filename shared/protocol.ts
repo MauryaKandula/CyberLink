@@ -25,12 +25,12 @@ export type Permission = (typeof PERMISSIONS)[number];
 export const DEFAULT_PERMISSIONS: Permission[] = ['view', 'input', 'audio'];
 
 export const STREAM_PROFILES = {
-  auto: { id: 'auto', label: 'AUTO', maxHeight: 1080, fps: 60, maxBitrateKbps: 18000, minBitrateKbps: 500 },
-  ghost: { id: 'ghost', label: 'GHOST', maxHeight: 720, fps: 60, maxBitrateKbps: 4000, minBitrateKbps: 500 },
-  balanced: { id: 'balanced', label: 'BALANCED', maxHeight: 1080, fps: 60, maxBitrateKbps: 15000, minBitrateKbps: 1500 },
-  overdrive: { id: 'overdrive', label: 'OVERDRIVE', maxHeight: 1440, fps: 120, maxBitrateKbps: 40000, minBitrateKbps: 4000 },
-  ultra: { id: 'ultra', label: 'ULTRA', maxHeight: 2160, fps: 60, maxBitrateKbps: 50000, minBitrateKbps: 8000 },
-  saver: { id: 'saver', label: 'MOBILE DATA', maxHeight: 540, fps: 30, maxBitrateKbps: 1200, minBitrateKbps: 250 },
+  auto: { id: 'auto', label: 'AUTO', maxHeight: 1080, fps: 60, maxBitrateKbps: 20000, minBitrateKbps: 2000, startBitrateKbps: 8000 },
+  ghost: { id: 'ghost', label: 'GHOST', maxHeight: 720, fps: 60, maxBitrateKbps: 6000, minBitrateKbps: 1000, startBitrateKbps: 3500 },
+  balanced: { id: 'balanced', label: 'BALANCED', maxHeight: 1080, fps: 60, maxBitrateKbps: 20000, minBitrateKbps: 3000, startBitrateKbps: 10000 },
+  overdrive: { id: 'overdrive', label: 'HYPERDRIVE', maxHeight: 1080, fps: 120, maxBitrateKbps: 35000, minBitrateKbps: 6000, startBitrateKbps: 18000 },
+  ultra: { id: 'ultra', label: 'ULTRA', maxHeight: 1440, fps: 60, maxBitrateKbps: 45000, minBitrateKbps: 8000, startBitrateKbps: 22000 },
+  saver: { id: 'saver', label: 'MOBILE DATA', maxHeight: 720, fps: 30, maxBitrateKbps: 2500, minBitrateKbps: 400, startBitrateKbps: 1200 },
 } as const;
 export type StreamProfileId = keyof typeof STREAM_PROFILES;
 export const isStreamProfileId = (v: unknown): v is StreamProfileId =>
@@ -43,6 +43,7 @@ export type ClientSignal =
   | { t: 'pair.req'; v: number; deviceId: string; deviceName: string; platform: string; nc: string; mac: string }
   | { t: 'auth.hello'; v: number; deviceId: string; nc: string }
   | { t: 'auth.proof'; mac: string }
+  | { t: 'ping'; ts: number }
   | SealedEnvelope;
 
 /** Host → client */
@@ -55,6 +56,7 @@ export type HostSignal =
   | { t: 'auth.ok'; mac: string; perms: Permission[]; expiresAt: number }
   | { t: 'auth.fail'; reason: string }
   | { t: 'session.end'; reason: string }
+  | { t: 'pong'; ts: number }
   | SealedEnvelope;
 
 /** HMAC-authenticated envelope for post-auth signaling. body is a JSON string of SignalBody. */
@@ -148,6 +150,18 @@ export interface HostTelemetry {
   uptimeSec: number;
 }
 
+export interface HostStreamStats {
+  encoderImpl: string | null;
+  powerEfficientEncoder: boolean | null;
+  encodeMs: number | null;
+  qualityLimitationReason: string | null;
+  fps: number | null;
+  bitrateKbps: number | null;
+  width: number | null;
+  height: number | null;
+  framesDropped: number | null;
+}
+
 export type CtrlHostMsg =
   | {
       k: 'hello';
@@ -161,6 +175,7 @@ export type CtrlHostMsg =
       caps: { gamepad: 'keyboard-map' | 'xinput' | 'none'; power: PowerAction[]; shortcuts: boolean; files: boolean; maxFileBytes: number };
     }
   | { k: 'telemetry'; data: HostTelemetry }
+  | { k: 'streamStats'; data: HostStreamStats }
   | { k: 'clip'; text: string }
   | { k: 'monitor'; id: string }
   | { k: 'profile'; id: StreamProfileId }

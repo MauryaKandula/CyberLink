@@ -6,6 +6,7 @@ export type ConnectionBadge =
   | 'DIRECT LAN'
   | 'REMOTE DIRECT'
   | 'RELAYED'
+  | 'DEGRADED'
   | 'RECONNECTING'
   | 'OFFLINE';
 
@@ -106,6 +107,7 @@ export function resolveConnectionBadge(
   path: TransportPath | null,
   candidateType: string | null = null,
 ): ConnectionBadge {
+  if (state === 'degraded') return 'DEGRADED';
   if (state === 'reconnecting') return 'RECONNECTING';
   if (state === 'connecting' || state === 'authenticating' || state === 'awaiting-approval' || state === 'negotiating') {
     return 'CONNECTING';

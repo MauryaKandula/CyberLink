@@ -261,16 +261,13 @@ function renderDevices(snap: HostSnapshot): void {
 
     const unattLabel = document.createElement('label');
     unattLabel.className = 'perm-chip';
-    unattLabel.title = snap.settings.allowUnattended
-      ? 'Allow this device to connect without owner prompt'
-      : 'Enable "Allow unattended access" in Settings first';
+    unattLabel.title = 'Allow this trusted device to connect without repeated approval prompts';
     const unattCb = document.createElement('input');
     unattCb.type = 'checkbox';
     unattCb.checked = d.unattended;
-    unattCb.disabled = !snap.settings.allowUnattended;
     unattCb.onchange = () => api.updateDevice(d.deviceId, { unattended: unattCb.checked });
     unattLabel.appendChild(unattCb);
-    unattLabel.appendChild(document.createTextNode('unattended'));
+    unattLabel.appendChild(document.createTextNode('Trusted (unattended)'));
     permsDiv.appendChild(unattLabel);
 
     el.appendChild(permsDiv);
@@ -318,14 +315,9 @@ function renderApproval(snap: HostSnapshot): void {
   document.getElementById('approvalFingerprint')!.textContent = req.fingerprint;
   const wrap = document.getElementById('approveUnattendedWrap')!;
   const cb = document.getElementById('approveUnattended') as HTMLInputElement;
-  if (req.kind === 'pair') {
-    wrap.classList.remove('hidden');
-    if (req.id !== lastApprovalId) {
-      cb.checked = false;
-      lastApprovalId = req.id;
-    }
-  } else {
-    wrap.classList.add('hidden');
+  // Show persistent trust option for BOTH initial pairing AND subsequent session prompts
+  wrap.classList.remove('hidden');
+  if (req.id !== lastApprovalId) {
     cb.checked = false;
     lastApprovalId = req.id;
   }
@@ -409,11 +401,14 @@ document.getElementById('testInputBtn')!.addEventListener('click', async () => {
     `available=${res.available}, gamepadMode=${res.gamepadMode}`;
 });
 
+document.getElementById('trustApproveBtn')!.addEventListener('click', () => {
+  if (currentSnap?.pendingApproval) {
+    api.respondApproval(currentSnap.pendingApproval.id, true, true);
+  }
+});
 document.getElementById('approveBtn')!.addEventListener('click', () => {
   if (currentSnap?.pendingApproval) {
-    const grantUnattended =
-      currentSnap.pendingApproval.kind === 'pair' &&
-      (document.getElementById('approveUnattended') as HTMLInputElement).checked;
+    const grantUnattended = (document.getElementById('approveUnattended') as HTMLInputElement).checked;
     api.respondApproval(currentSnap.pendingApproval.id, true, grantUnattended);
   }
 });

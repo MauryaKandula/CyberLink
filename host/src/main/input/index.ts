@@ -110,6 +110,23 @@ export function createInputInjector(opts?: {
   const heldButtons = new Set<MouseButton>();
   const unknownCodesWarned = new Set<string>();
   const gamepadMapper = new GamepadMapper(opts?.now);
+  const getNow = opts?.now ?? (() => Date.now());
+
+  // Cache virtual desktop metrics to avoid 4 FFI calls per absMove
+  let cachedMetrics: { vx: number; vy: number; vw: number; vh: number; fetchedAt: number } | null = null;
+  function getVirtualMetrics(): { vx: number; vy: number; vw: number; vh: number } {
+    const t = getNow();
+    if (!cachedMetrics || t - cachedMetrics.fetchedAt > 2000) {
+      cachedMetrics = {
+        vx: backend!.getSystemMetrics(SM_XVIRTUALSCREEN),
+        vy: backend!.getSystemMetrics(SM_YVIRTUALSCREEN),
+        vw: backend!.getSystemMetrics(SM_CXVIRTUALSCREEN),
+        vh: backend!.getSystemMetrics(SM_CYVIRTUALSCREEN),
+        fetchedAt: t,
+      };
+    }
+    return cachedMetrics;
+  }
 
   function buildKeyRecord(code: string, down: boolean): KeyboardInputRecord | null {
     const spec = KEY_MAP[code];
@@ -169,10 +186,7 @@ export function createInputInjector(opts?: {
       const px = bounds.x + cx * Math.max(0, bounds.width - 1);
       const py = bounds.y + cy * Math.max(0, bounds.height - 1);
 
-      const vx = backend.getSystemMetrics(SM_XVIRTUALSCREEN);
-      const vy = backend.getSystemMetrics(SM_YVIRTUALSCREEN);
-      const vw = backend.getSystemMetrics(SM_CXVIRTUALSCREEN);
-      const vh = backend.getSystemMetrics(SM_CYVIRTUALSCREEN);
+      const { vx, vy, vw, vh } = getVirtualMetrics();
 
       const absX = vw > 1 ? clampInt(((px - vx) * 65535) / (vw - 1), 0, 65535) : 0;
       const absY = vh > 1 ? clampInt(((py - vy) * 65535) / (vh - 1), 0, 65535) : 0;
@@ -357,6 +371,10 @@ export function createInputInjector(opts?: {
     lockWorkstation(): boolean {
       if (!available) return false;
       return backend.lockWorkStation();
+    },
+
+    invalidateMetrics(): void {
+      cachedMetrics = null;
     },
   };
 }
