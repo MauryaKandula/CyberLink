@@ -69,8 +69,14 @@ jobs:
           cd host
           npm ci --no-audit --no-fund
           npm run dist
-          Get-ChildItem -Path release -File -ErrorAction SilentlyContinue | Copy-Item -Destination ../release/
-          Get-ChildItem -Path dist -Filter "*.exe" -File -ErrorAction SilentlyContinue | Copy-Item -Destination ../release/
+          Get-ChildItem -Path release -File -ErrorAction SilentlyContinue | ForEach-Object {
+            $dstName = $_.Name -replace ' ', '-'
+            Copy-Item -Path $_.FullName -Destination (Join-Path "../release" $dstName) -Force
+          }
+          Get-ChildItem -Path dist -Filter "*.exe" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            $dstName = $_.Name -replace ' ', '-'
+            Copy-Item -Path $_.FullName -Destination (Join-Path "../release" $dstName) -Force
+          }
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -115,6 +121,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           mkdir -p release
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
           cd android
           chmod +x gradlew
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
@@ -157,10 +164,11 @@ jobs:
           cd release-artifacts
           sha256sum * > SHA256SUMS.txt
 
-      - name: Create Draft GitHub Release
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          draft: false
           prerelease: false
-          generate_release_notes: true
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false
           files: release-artifacts/*
