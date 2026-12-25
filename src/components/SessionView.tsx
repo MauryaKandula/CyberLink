@@ -136,6 +136,8 @@ export function SessionView({
   const holdTimerRef = useRef<number | null>(null);
   const threeFingerTimerRef = useRef<number | null>(null);
   const dockHideTimerRef = useRef<number | null>(null);
+  const singleTapTimerRef = useRef<number | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
   const scrollAccumRef = useRef({ x: 0, y: 0 });
   const edgeSwipeStartYRef = useRef<number | null>(null);
 
@@ -323,6 +325,21 @@ export function SessionView({
     }
   };
 
+  const clearPendingTap = () => {
+    if (singleTapTimerRef.current) {
+      window.clearTimeout(singleTapTimerRef.current);
+      singleTapTimerRef.current = null;
+    }
+    lastTapRef.current = null;
+  };
+
+  useEffect(() => {
+    return () => {
+      clearTimers();
+      clearPendingTap();
+    };
+  }, []);
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     unlockAudioAndFullscreen();
     if (e.target !== surfaceRef.current && e.target !== videoRef.current) return;
@@ -474,6 +491,7 @@ export function SessionView({
 
       if (Math.hypot(tracked.x - tracked.startX, tracked.y - tracked.startY) > 8) {
         movedBeyondTapRef.current = true;
+        clearPendingTap();
         if (holdTimerRef.current) {
           window.clearTimeout(holdTimerRef.current);
           holdTimerRef.current = null;
@@ -557,6 +575,7 @@ export function SessionView({
 
     pointersRef.current.delete(e.pointerId);
     clearTimers();
+    clearPendingTap();
 
     if (dragActiveRef.current) {
       session.button('left', false);
@@ -567,16 +586,44 @@ export function SessionView({
       const elapsed = tracked ? performance.now() - tracked.startTime : 999;
       if (!movedBeyondTapRef.current && elapsed < 260) {
         if (maxFingersRef.current === 1) {
-          if (inputModeRef.current === 'direct' && tracked) {
-            const pt = mapPoint(tracked.x, tracked.y);
-            if (pt) session.absMove(pt.nx, pt.ny);
+          const isRightDoubleTap =
+            inputModeRef.current === 'trackpad' &&
+            settingsRef.current.doubleTapAction === 'right-click';
+          if (isRightDoubleTap && tracked) {
+            const now = performance.now();
+            const prev = lastTapRef.current;
+            if (
+              prev &&
+              now - prev.time <= 220 &&
+              Math.hypot(tracked.x - prev.x, tracked.y - prev.y) <= 28
+            ) {
+              clearPendingTap();
+              session.click('right');
+              playUiFeedback('right');
+            } else {
+              clearPendingTap();
+              lastTapRef.current = { time: now, x: tracked.x, y: tracked.y };
+              singleTapTimerRef.current = window.setTimeout(() => {
+                singleTapTimerRef.current = null;
+                lastTapRef.current = null;
+                session.click('left');
+                playUiFeedback('click');
+              }, 180);
+            }
+          } else {
+            if (inputModeRef.current === 'direct' && tracked) {
+              const pt = mapPoint(tracked.x, tracked.y);
+              if (pt) session.absMove(pt.nx, pt.ny);
+            }
+            session.click('left');
+            playUiFeedback('click');
           }
-          session.click('left');
-          playUiFeedback('click');
         } else if (maxFingersRef.current === 2) {
+          clearPendingTap();
           session.click('right');
           playUiFeedback('right');
         } else if (maxFingersRef.current === 3) {
+          clearPendingTap();
           session.click('middle');
           playUiFeedback('click');
         }
@@ -596,6 +643,7 @@ export function SessionView({
     }
     pointersRef.current.delete(e.pointerId);
     clearTimers();
+    clearPendingTap();
     if (dragActiveRef.current) {
       session.button('left', false);
       dragActiveRef.current = false;

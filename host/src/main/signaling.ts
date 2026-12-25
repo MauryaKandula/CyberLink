@@ -29,15 +29,16 @@ import {
   verifyPairRequest,
 } from '../../../shared/secureChannel';
 import type { IHostStore } from './store';
-import type { ApprovalRequest, PairStateSnapshot, PublicDevice } from './types';
+import type { ApprovalDecision, ApprovalRequest, PairStateSnapshot, PublicDevice } from './types';
 
 export const PAIR_TTL_MS = 5 * 60 * 1000;
 export const PAIR_MAX_BAD_ATTEMPTS = 5;
 export const APPROVAL_TIMEOUT_MS = 60 * 1000;
+export const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 export const MAX_CONCURRENT_SESSIONS = 4;
 
 export interface OwnerApprover {
-  requestApproval(req: ApprovalRequest): Promise<boolean>;
+  requestApproval(req: ApprovalRequest): Promise<ApprovalDecision>;
 }
 
 export interface VirtualSocket {
@@ -76,6 +77,16 @@ const MIME_TYPES: Record<string, string> = {
   '.webmanifest': 'application/manifest+json',
 };
 
+function isPrivateLanHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  if (h.endsWith('.local')) return true;
+  return false;
+}
+
 export function isOriginAllowed(originHeader: string | undefined, hostHeader: string | undefined): boolean {
   if (!originHeader) return true; // native clients may omit Origin
   let parsed: URL;
@@ -85,8 +96,9 @@ export function isOriginAllowed(originHeader: string | undefined, hostHeader: st
     return false;
   }
   if (parsed.protocol === 'capacitor:' && parsed.hostname === 'localhost') return true;
-  if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname === 'localhost') return true;
-  if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname === '127.0.0.1') return true;
+  if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && isPrivateLanHostname(parsed.hostname)) {
+    return true;
+  }
   if (hostHeader) {
     const reqHost = hostHeader.split(':')[0]?.toLowerCase();
     if (reqHost && (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.toLowerCase() === reqHost) {
@@ -100,6 +112,9 @@ export interface SignalingServerOptions {
   store: IHostStore;
   approver: OwnerApprover;
   webRoot?: string | null;
+  hostVersion?: string;
+  sessionTtlMs?: number;
+  maxConnectionsPerIpPerMinute?: number;
   iceServers?: Array<{ urls: string[]; username?: string; credential?: string }>;
   getIceServers?: () => Array<{ urls: string[]; username?: string; credential?: string }>;
 }
@@ -108,6 +123,9 @@ export class SignalingCore extends EventEmitter {
   private readonly store: IHostStore;
   private readonly approver: OwnerApprover;
   private readonly webRoot: string | null;
+  private readonly hostVersion: string;
+  private readonly sessionTtlMs: number;
+  private readonly maxConnectionsPerIpPerMinute: number;
   private readonly iceServers: Array<{ urls: string[]; username?: string; credential?: string }>;
   private readonly getIceServers?: () => Array<{ urls: string[]; username?: string; credential?: string }>;
 
@@ -125,6 +143,7 @@ export class SignalingCore extends EventEmitter {
     info: SignalingSession;
     socket: VirtualSocket;
     channel: SecureSignalChannel;
+    expiryTimer: NodeJS.Timeout | null;
   }>();
 
   constructor(opts: SignalingServerOptions) {
@@ -132,6 +151,9 @@ export class SignalingCore extends EventEmitter {
     this.store = opts.store;
     this.approver = opts.approver;
     this.webRoot = opts.webRoot ?? null;
+    this.hostVersion = opts.hostVersion ?? '1.1.0';
+    this.sessionTtlMs = opts.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
+    this.maxConnectionsPerIpPerMinute = opts.maxConnectionsPerIpPerMinute ?? 30;
     this.iceServers = opts.iceServers ?? [
       { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
     ];
@@ -207,7 +229,7 @@ export class SignalingCore extends EventEmitter {
       }
     }
     const list = (this.ipRates.get(ip) ?? []).filter((t) => t > cutoff);
-    if (list.length >= 30) {
+    if (list.length >= this.maxConnectionsPerIpPerMinute) {
       this.ipRates.set(ip, list);
       return false;
     }
@@ -289,27 +311,59 @@ export class SignalingCore extends EventEmitter {
     const method = req.method ?? 'GET';
     const urlPath = (req.url ?? '/').split('?')[0];
 
-    if (method === 'GET' && urlPath === '/api/host') {
-      const id = this.store.getIdentity();
-      res.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'Access-Control-Allow-Origin': '*',
-      });
-      res.end(JSON.stringify({
-        hostId: id.hostId,
-        hostName: id.hostName,
-        protocolVersion: PROTOCOL_VERSION,
-      }));
+    if (method === 'OPTIONS' && (urlPath === '/api/host' || urlPath === '/api/ice')) {
+      const origin = req.headers.origin;
+      if (origin && !isOriginAllowed(origin, req.headers.host)) {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
+      const headers: Record<string, string> = {
+        'Access-Control-Allow-Methods': 'GET,OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type',
+      };
+      if (origin) {
+        headers['Access-Control-Allow-Origin'] = origin;
+        headers['Vary'] = 'Origin';
+      }
+      res.writeHead(204, headers);
+      res.end();
       return;
     }
 
-    if (method === 'GET' && urlPath === '/api/ice') {
-      res.writeHead(200, {
+    if (method === 'GET' && (urlPath === '/api/host' || urlPath === '/api/ice')) {
+      const origin = req.headers.origin;
+      if (origin && !isOriginAllowed(origin, req.headers.host)) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Origin not allowed' }));
+        return;
+      }
+      const corsHeaders: Record<string, string> = {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
-        'Access-Control-Allow-Origin': '*',
-      });
+        'X-Content-Type-Options': 'nosniff',
+      };
+      if (origin) {
+        corsHeaders['Access-Control-Allow-Origin'] = origin;
+        corsHeaders['Vary'] = 'Origin';
+      }
+
+      if (urlPath === '/api/host') {
+        const id = this.store.getIdentity();
+        const settings = this.store.getSettings();
+        res.writeHead(200, corsHeaders);
+        res.end(JSON.stringify({
+          hostId: id.hostId,
+          hostName: id.hostName,
+          hostVersion: this.hostVersion,
+          protocolVersion: PROTOCOL_VERSION,
+          relayEnabled: Boolean(settings.internetAccessEnabled && settings.relayUrl),
+          turnConfigured: Boolean(settings.turnUrl),
+        }));
+        return;
+      }
+
+      res.writeHead(200, corsHeaders);
       res.end(JSON.stringify({ iceServers: this.getIceServers ? this.getIceServers() : this.iceServers }));
       return;
     }
@@ -418,6 +472,8 @@ export class SignalingCore extends EventEmitter {
       closed = true;
       if (state.stage === 'authenticated') {
         const sid = state.sessionId;
+        const entry = this.sessions.get(sid);
+        if (entry?.expiryTimer) clearTimeout(entry.expiryTimer);
         if (this.sessions.delete(sid)) {
           this.emit('sessionClose', sid, 'disconnected');
         }
@@ -491,7 +547,7 @@ export class SignalingCore extends EventEmitter {
 
         const deviceSecret = randomBytes(32);
         const fingerprint = shortFingerprint(deviceSecret);
-        const approved = await this.requestApprovalWithTimeout({
+        const decision = await this.requestApprovalWithTimeout({
           id: `pair-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           kind: 'pair',
           deviceId: msg.deviceId,
@@ -502,9 +558,14 @@ export class SignalingCore extends EventEmitter {
         });
 
         if (closed) return;
-        if (!approved) {
+        if (!decision.approved) {
           failAndClose({ t: 'pair.denied', reason: 'owner-denied' });
           return;
+        }
+
+        const grantUnattended = Boolean(decision.grantUnattended);
+        if (grantUnattended) {
+          this.store.updateSettings({ allowUnattended: true });
         }
 
         const identity = this.store.getIdentity();
@@ -515,7 +576,7 @@ export class SignalingCore extends EventEmitter {
             platform: msg.platform,
             fingerprint,
             perms: [...DEFAULT_PERMISSIONS],
-            unattended: false,
+            unattended: grantUnattended,
             pairedAt: Date.now(),
             lastSeen: Date.now(),
           },
@@ -596,7 +657,7 @@ export class SignalingCore extends EventEmitter {
         if (!unattendedOk) {
           state = { stage: 'auth-pending' };
           sendSignal({ t: 'auth.pending' });
-          const approved = await this.requestApprovalWithTimeout({
+          const decision = await this.requestApprovalWithTimeout({
             id: `auth-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             kind: 'session',
             deviceId: freshDevice.deviceId,
@@ -606,7 +667,7 @@ export class SignalingCore extends EventEmitter {
             expiresAt: Date.now() + APPROVAL_TIMEOUT_MS,
           });
           if (closed) return;
-          if (!approved) {
+          if (!decision.approved) {
             failAndClose({ t: 'auth.fail', reason: 'owner-denied' });
             return;
           }
@@ -629,6 +690,7 @@ export class SignalingCore extends EventEmitter {
         this.store.touchDevice(latestDevice.deviceId);
 
         const sessionId = `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        const expiresAt = Date.now() + this.sessionTtlMs;
         const sessionInfo: SignalingSession = {
           sessionId,
           deviceId: latestDevice.deviceId,
@@ -644,6 +706,8 @@ export class SignalingCore extends EventEmitter {
           },
           end: (reason: string) => {
             if (closed) return;
+            const entry = this.sessions.get(sessionId);
+            if (entry?.expiryTimer) clearTimeout(entry.expiryTimer);
             failAndClose({ t: 'session.end', reason }, 1000, reason);
             if (this.sessions.delete(sessionId)) {
               this.emit('sessionClose', sessionId, reason);
@@ -651,14 +715,19 @@ export class SignalingCore extends EventEmitter {
           },
         };
 
+        const expiryTimer = setTimeout(() => {
+          sessionInfo.end('session-expired');
+        }, Math.max(100, this.sessionTtlMs));
+        if (typeof expiryTimer.unref === 'function') expiryTimer.unref();
+
         state = { stage: 'authenticated', sessionId, channel };
-        this.sessions.set(sessionId, { info: sessionInfo, socket, channel });
+        this.sessions.set(sessionId, { info: sessionInfo, socket, channel, expiryTimer });
 
         sendSignal({
           t: 'auth.ok',
           mac: hostProof,
           perms: latestDevice.perms,
-          expiresAt: Date.now() + 24 * 3600 * 1000,
+          expiresAt,
         });
 
         this.emit('sessionOpen', sessionInfo);
@@ -674,6 +743,8 @@ export class SignalingCore extends EventEmitter {
         const body = state.channel.open(msg);
         if (!body) {
           const sid = state.sessionId;
+          const entry = this.sessions.get(sid);
+          if (entry?.expiryTimer) clearTimeout(entry.expiryTimer);
           failAndClose({ t: 'session.end', reason: 'security-error' }, 1008, 'security-error');
           if (this.sessions.delete(sid)) {
             this.emit('sessionClose', sid, 'security-error');
@@ -689,29 +760,33 @@ export class SignalingCore extends EventEmitter {
     });
   }
 
-  private requestApprovalWithTimeout(req: ApprovalRequest): Promise<boolean> {
+  private requestApprovalWithTimeout(req: ApprovalRequest): Promise<{ approved: boolean; grantUnattended: boolean }> {
     return new Promise((resolve) => {
       let settled = false;
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
-          resolve(false);
+          resolve({ approved: false, grantUnattended: false });
         }
       }, Math.max(1000, req.expiresAt - Date.now()));
 
       this.approver.requestApproval(req).then(
-        (ok) => {
+        (res) => {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
-            resolve(Boolean(ok));
+            if (typeof res === 'boolean') {
+              resolve({ approved: res, grantUnattended: false });
+            } else {
+              resolve({ approved: Boolean(res?.approved), grantUnattended: Boolean(res?.grantUnattended) });
+            }
           }
         },
         () => {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
-            resolve(false);
+            resolve({ approved: false, grantUnattended: false });
           }
         },
       );

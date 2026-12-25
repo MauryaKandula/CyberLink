@@ -9,6 +9,8 @@ declare global {
   }
 }
 
+export {};
+
 const labelEl = document.getElementById('label')!;
 const btn = document.getElementById('disconnectBtn')!;
 

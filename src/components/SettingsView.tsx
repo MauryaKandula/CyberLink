@@ -78,7 +78,7 @@ export function SettingsView({ settings, onChange, onBack }: SettingsViewProps) 
             <label className="text-sm font-medium text-[var(--cl-text)] block mb-2">
               Default Stream Profile
             </label>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
               {(Object.keys(STREAM_PROFILES) as StreamProfileId[]).map((id) => {
                 const prof = STREAM_PROFILES[id];
                 const active = settings.defaultStreamProfile === id;
@@ -103,6 +103,12 @@ export function SettingsView({ settings, onChange, onBack }: SettingsViewProps) 
             </div>
           </div>
 
+          <ToggleRow
+            label="Allow Mobile Data / Relay Fallback"
+            description="Automatically use a configured relay URL when direct home Wi-Fi is unreachable"
+            checked={settings.allowRemoteRelay}
+            onChange={(v) => update('allowRemoteRelay', v)}
+          />
           <ToggleRow
             label="Host System Audio"
             description="Stream Opus system audio from the host PC"
@@ -155,6 +161,38 @@ export function SettingsView({ settings, onChange, onBack }: SettingsViewProps) 
             checked={settings.trackpadAcceleration}
             onChange={(v) => update('trackpadAcceleration', v)}
           />
+          <div>
+            <div className="text-sm font-medium text-[var(--cl-text)] mb-1">
+              Trackpad Double-Tap Action
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => update('doubleTapAction', 'double-click')}
+                className={`cl-btn px-3 py-2.5 min-h-[44px] rounded-xl border text-left ${
+                  settings.doubleTapAction === 'double-click'
+                    ? 'border-[var(--cl-accent)] bg-[var(--cl-accent-dim)]'
+                    : 'border-[var(--cl-hairline)] bg-[var(--cl-bg)]'
+                }`}
+              >
+                <div className="text-xs font-semibold text-[var(--cl-text)]">Double-Click</div>
+                <div className="text-[11px] text-[var(--cl-text-muted)]">Zero tap delay (default)</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => update('doubleTapAction', 'right-click')}
+                className={`cl-btn px-3 py-2.5 min-h-[44px] rounded-xl border text-left ${
+                  settings.doubleTapAction === 'right-click'
+                    ? 'border-[var(--cl-accent)] bg-[var(--cl-accent-dim)]'
+                    : 'border-[var(--cl-hairline)] bg-[var(--cl-bg)]'
+                }`}
+              >
+                <div className="text-xs font-semibold text-[var(--cl-text)]">Right-Click</div>
+                <div className="text-[11px] text-[var(--cl-text-muted)]">2-tap opens context menu</div>
+              </button>
+            </div>
+          </div>
+
           <ToggleRow
             label="Natural Scrolling"
             description="Invert two-finger scroll direction"
@@ -180,7 +218,7 @@ export function SettingsView({ settings, onChange, onBack }: SettingsViewProps) 
           <Shield className="w-5 h-5 text-[var(--cl-emerald)] shrink-0 mt-0.5" />
           <div className="text-xs text-[var(--cl-text-muted)] leading-relaxed">
             <div className="text-sm font-semibold text-[var(--cl-text)] mb-1">
-              CyberLink Client v2.0
+              CyberLink Client v1.1.0
             </div>
             <p className="mb-1.5">
               Device keys are stored locally. Pairing uses a one-time 80-bit secret, and all WebRTC SDP/ICE signaling is sealed with mutual HMAC authentication.

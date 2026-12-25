@@ -58,7 +58,7 @@ export function normalizeManualHostUrl(input: string): string | null {
       if (!u.pathname || u.pathname === '/') {
         u.pathname = SIGNAL_PATH;
       }
-      if (!u.port) {
+      if (!u.port && u.protocol === 'ws:') {
         u.port = String(DEFAULT_HOST_PORT);
       }
       return u.toString();

@@ -126,6 +126,7 @@ export default function App() {
       const sess = new CyberLinkSession(host, {
         profile: settings.defaultStreamProfile,
         audio: settings.audio,
+        allowRelay: settings.allowRemoteRelay,
         maxWidth: Math.round(window.screen.width * dpr),
         maxHeight: Math.round(window.screen.height * dpr),
       });
@@ -153,7 +154,7 @@ export default function App() {
 
       sess.connect();
     },
-    [refreshHosts, settings.audio, settings.defaultStreamProfile, teardownSession]
+    [refreshHosts, settings.allowRemoteRelay, settings.audio, settings.defaultStreamProfile, teardownSession]
   );
 
   const handleRemoveHost = useCallback(
@@ -164,9 +165,13 @@ export default function App() {
     [refreshHosts]
   );
 
-  const handleUpdateRelay = useCallback(
-    async (host: SavedHost, relayUrl: string) => {
-      await hostStore.save({ ...host, relayUrl: relayUrl || undefined });
+  const handleUpdateHostEndpoints = useCallback(
+    async (host: SavedHost, patch: { url?: string; relayUrl?: string }) => {
+      await hostStore.save({
+        ...host,
+        url: patch.url ? patch.url : host.url,
+        relayUrl: patch.relayUrl !== undefined ? (patch.relayUrl || undefined) : host.relayUrl,
+      });
       await refreshHosts();
     },
     [refreshHosts]
@@ -262,7 +267,7 @@ export default function App() {
       hosts={hosts}
       loading={hostsLoading}
       onConnect={startSession}
-      onUpdateRelay={handleUpdateRelay}
+      onUpdateEndpoints={handleUpdateHostEndpoints}
       onRemove={handleRemoveHost}
       onOpenPair={() => {
         setInitialPairLink(null);

@@ -17,16 +17,19 @@
 
 export const PROTOCOL_VERSION = 1;
 export const DEFAULT_HOST_PORT = 47800;
+export const DISCOVERY_UDP_PORT = 47801;
 export const SIGNAL_PATH = '/signal';
 
 export const PERMISSIONS = ['view', 'input', 'audio', 'clipboard', 'files', 'power'] as const;
 export type Permission = (typeof PERMISSIONS)[number];
-export const DEFAULT_PERMISSIONS: Permission[] = ['view', 'input', 'audio', 'clipboard'];
+export const DEFAULT_PERMISSIONS: Permission[] = ['view', 'input', 'audio'];
 
 export const STREAM_PROFILES = {
+  auto: { id: 'auto', label: 'AUTO', maxHeight: 1080, fps: 60, maxBitrateKbps: 18000, minBitrateKbps: 500 },
   ghost: { id: 'ghost', label: 'GHOST', maxHeight: 720, fps: 60, maxBitrateKbps: 4000, minBitrateKbps: 500 },
   balanced: { id: 'balanced', label: 'BALANCED', maxHeight: 1080, fps: 60, maxBitrateKbps: 15000, minBitrateKbps: 1500 },
   overdrive: { id: 'overdrive', label: 'OVERDRIVE', maxHeight: 1440, fps: 120, maxBitrateKbps: 40000, minBitrateKbps: 4000 },
+  ultra: { id: 'ultra', label: 'ULTRA', maxHeight: 2160, fps: 60, maxBitrateKbps: 50000, minBitrateKbps: 8000 },
   saver: { id: 'saver', label: 'MOBILE DATA', maxHeight: 540, fps: 30, maxBitrateKbps: 1200, minBitrateKbps: 250 },
 } as const;
 export type StreamProfileId = keyof typeof STREAM_PROFILES;
@@ -149,6 +152,7 @@ export type CtrlHostMsg =
   | {
       k: 'hello';
       hostName: string;
+      hostVersion?: string;
       os: string;
       perms: Permission[];
       monitors: MonitorInfo[];

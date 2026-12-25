@@ -52,6 +52,12 @@ jobs:
         with:
           node-version: 22
 
+      - name: Build web bundle (embedded in host extraResources)
+        shell: pwsh
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
       - name: Build Windows installer
         shell: pwsh
         run: |

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { resolveConnectionBadge } from '../net/discovery';
 import type { HostTelemetry, ICyberLinkSession, LiveStats } from '../net/types';
 
 interface StatsHudProps {
@@ -57,9 +58,8 @@ export function StatsHud({ session }: StatsHudProps) {
         <span>{bitrate}bps</span>
         <span>RTT {rtt}</span>
         <span>IN {inputRtt}</span>
-        <span className="uppercase text-[var(--cl-text-muted)]">
-          {stats?.path ?? 'direct'}
-          {stats?.candidateType ? `/${stats.candidateType}` : ''}
+        <span className="uppercase text-[var(--cl-emerald)] font-semibold">
+          {resolveConnectionBadge('streaming', stats?.path ?? 'direct', stats?.candidateType ?? null)}
         </span>
         {stats?.codec && (
           <span className="flex items-center gap-1 text-[var(--cl-text-muted)]">

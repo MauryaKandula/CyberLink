@@ -13,7 +13,10 @@ import {
   verifyHostAuthProof,
 } from '../../shared/secureChannel';
 import { SignalingCore, type OwnerApprover, type SignalingSession } from '../src/main/signaling';
+import { LanDiscoveryResponder } from '../src/main/discovery';
 import { MemoryHostStore } from '../src/main/store';
+import dgram from 'node:dgram';
+import { DEFAULT_PERMISSIONS } from '../../shared/protocol';
 
 interface TestClient {
   ws: WebSocket;
@@ -238,7 +241,110 @@ test('SignalingCore: full pair + auth + sealed offer exchange and negative secur
     assert.equal(revReply.t, 'auth.fail');
     if (revReply.t === 'auth.fail') assert.equal(revReply.reason, 'unknown-device');
     cRevoked.close();
+
+    // 10. Evil Origin rejected with 403 on HTTP /api/host and /api/ice
+    const evilHostRes = await fetch(`${baseUrl}/api/host`, { headers: { Origin: 'https://evil.example.com' } });
+    assert.equal(evilHostRes.status, 403);
+    const lanHostRes = await fetch(`${baseUrl}/api/host`, { headers: { Origin: 'http://192.168.1.50:47800' } });
+    assert.equal(lanHostRes.status, 200);
+    assert.equal(lanHostRes.headers.get('access-control-allow-origin'), 'http://192.168.1.50:47800');
   } finally {
     await core.close();
+  }
+});
+
+test('SignalingCore: DEFAULT_PERMISSIONS excludes clipboard/files/power, opt-in unattended & session TTL expiry', async () => {
+  assert.deepEqual(DEFAULT_PERMISSIONS, ['view', 'input', 'audio']);
+
+  const store = new MemoryHostStore('TrustPC');
+  const approver: OwnerApprover = {
+    async requestApproval(req) {
+      return req.kind === 'pair' ? { approved: true, grantUnattended: true } : false;
+    },
+  };
+  const core = new SignalingCore({ store, approver, hostVersion: '1.1.0', sessionTtlMs: 250 });
+  const port = await core.listen(0, '127.0.0.1');
+  const wsUrl = `ws://127.0.0.1:${port}/signal`;
+
+  try {
+    // Pair with opt-in unattended consent
+    const pair = core.generatePairCode();
+    const pairSecret = parsePairCode(pair.code!)!;
+    const deviceId = 'dev-unatt-001';
+    const ncPair = newNonce();
+    const cPair = await connectClient(wsUrl);
+    cPair.ws.send(JSON.stringify({
+      t: 'pair.req',
+      v: PROTOCOL_VERSION,
+      deviceId,
+      deviceName: 'Trusted S24U',
+      platform: 'android',
+      nc: ncPair,
+      mac: pairRequestMac(pairSecret, deviceId, 'Trusted S24U', 'android', ncPair),
+    }));
+    assert.equal((await cPair.next()).t, 'pair.pending');
+    const pairOk = await cPair.next();
+    assert.equal(pairOk.t, 'pair.ok');
+    if (pairOk.t !== 'pair.ok') throw new Error('Expected pair.ok');
+    const secret = openDeviceSecret(pairSecret, ncPair, pairOk.nh, pairOk.hostId, deviceId, pairOk.box)!;
+    cPair.close();
+
+    assert.equal(store.getSettings().allowUnattended, true);
+    assert.equal(store.getDevice(deviceId)?.unattended, true);
+    assert.deepEqual(store.getDevice(deviceId)?.perms, ['view', 'input', 'audio']);
+
+    // Reconnect WITHOUT triggering approval prompt (approver returns false for session!)
+    const cAuth = await connectClient(wsUrl);
+    const ncAuth = newNonce();
+    cAuth.ws.send(JSON.stringify({ t: 'auth.hello', v: PROTOCOL_VERSION, deviceId, nc: ncAuth }));
+    const ch = await cAuth.next();
+    assert.equal(ch.t, 'auth.challenge');
+    if (ch.t !== 'auth.challenge') throw new Error('Expected challenge');
+    cAuth.ws.send(JSON.stringify({
+      t: 'auth.proof',
+      mac: clientAuthProof(secret, deviceId, ch.hostId, ncAuth, ch.nh),
+    }));
+    const ok = await cAuth.next();
+    assert.equal(ok.t, 'auth.ok');
+
+    // Wait for session TTL expiry
+    const expired = await cAuth.next();
+    assert.equal(expired.t, 'session.end');
+    if (expired.t === 'session.end') assert.equal(expired.reason, 'session-expired');
+    cAuth.close();
+  } finally {
+    await core.close();
+  }
+});
+
+test('LanDiscoveryResponder: replies unicast to cl.discover without secrets', async () => {
+  const responder = new LanDiscoveryResponder({
+    port: 0,
+    getInfo: () => ({ hostId: 'host_disc_1234', hostName: 'AMMUAPPU', signalPort: 47800, hostVersion: '1.1.0' }),
+  });
+  const port = await responder.start();
+  assert.ok(port > 0);
+
+  const client = dgram.createSocket('udp4');
+  try {
+    const reply = await new Promise<string>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('UDP discovery timeout')), 2000);
+      client.once('message', (buf) => {
+        clearTimeout(t);
+        resolve(buf.toString('utf8'));
+      });
+      const probe = Buffer.from(JSON.stringify({ t: 'cl.discover', v: PROTOCOL_VERSION }), 'utf8');
+      client.send(probe, port, '127.0.0.1');
+    });
+    const parsed = JSON.parse(reply) as Record<string, unknown>;
+    assert.equal(parsed.t, 'cl.announce');
+    assert.equal(parsed.hostId, 'host_disc_1234');
+    assert.equal(parsed.hostName, 'AMMUAPPU');
+    assert.equal(parsed.port, 47800);
+    assert.equal(parsed.hostVersion, '1.1.0');
+    assert.equal(parsed.hostKey, undefined);
+  } finally {
+    client.close();
+    await responder.close();
   }
 });

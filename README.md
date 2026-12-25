@@ -12,10 +12,10 @@ Grab prebuilt binaries from **[GitHub Releases](https://github.com/MauryaKandula
 
 | Platform | Artifact | Notes |
 | :--- | :--- | :--- |
-| **Windows 10/11 (x64)** | `CyberLink-Host-Setup-1.0.0.exe` | NSIS installer — system tray host, WGC/DXGI capture, `SendInput` |
-| **Android (APK)** | `CyberLink-1.0.0-release.apk` | Signed release APK (`minSdk 26`, `targetSdk 36`, Samsung DeX & S Pen ready) |
-| **Android (Play Bundle)** | `CyberLink-1.0.0-release.aab` | Signed Android App Bundle |
-| **Web / PWA** | `CyberLink-web-1.0.0.zip` | Static web bundle (also served automatically by the Windows Host) |
+| **Windows 10/11 (x64)** | `CyberLink-Host-Setup-1.1.0.exe` | NSIS installer — system tray host, WGC/DXGI capture, `SendInput`, UDP LAN discovery |
+| **Android (APK)** | `CyberLink-1.1.0-release.apk` | Release APK (`minSdk 26`, `targetSdk 36`, `allowBackup=false`, Samsung DeX & S Pen ready) |
+| **Android (Play Bundle)** | `CyberLink-1.1.0-release.aab` | Signed Android App Bundle |
+| **Web / PWA** | `CyberLink-web-1.1.0.zip` | Static web bundle (also served automatically by the Windows Host) |
 | **Checksums** | `SHA256SUMS.txt` | SHA-256 verification hashes for all release artifacts |
 
 ---
@@ -23,8 +23,8 @@ Grab prebuilt binaries from **[GitHub Releases](https://github.com/MauryaKandula
 ## Step-by-Step Quick Start
 
 ### 1. Install & Start CyberLink Host on Your Windows PC
-1. Download and run **`CyberLink-Host-Setup-1.0.0.exe`**.
-2. Launch **CyberLink Host** — it runs in your Windows system tray (`0.0.0.0:47800`).
+1. Download and run **`CyberLink-Host-Setup-1.1.0.exe`**.
+2. Launch **CyberLink Host** — it runs in your Windows system tray (`TCP 0.0.0.0:47800`, `UDP 47801` LAN discovery).
 3. When Windows Firewall prompts, allow access on **Private networks** (or click **Add Private Firewall Rule** in **Host Dashboard → Settings**).
 4. Open **Host Dashboard → Pair Device** to display your QR code and 16-character pairing code (`XXXX-XXXX-XXXX-XXXX`).
 
@@ -51,9 +51,9 @@ Grab prebuilt binaries from **[GitHub Releases](https://github.com/MauryaKandula
 
 ## Features & Visual Profiles
 
-- **Stream Profiles (`shared/protocol.ts`):** `GHOST` (720p60 low-bandwidth), `BALANCED` (1080p60), `OVERDRIVE` (1440p120), `MOBILE DATA` (540p30).
+- **Stream Profiles (`shared/protocol.ts`):** `AUTO` (dynamic 540p–1080p60 with hysteresis), `GHOST` (720p60 low-bandwidth), `BALANCED` (1080p60), `OVERDRIVE` (1440p120), `ULTRA` (4K60), `MOBILE DATA` (540p30).
 - **Three Obsidian UI Profiles:** `STEALTH` (minimal professional), `OVERDRIVE` (cinematic command deck), and `GHOST` (zero blur/shadows/animations for maximum battery & Hz).
-- **Capability Gating:** Every device has per-device permissions (`view`, `input`, `audio`, `clipboard`, `files`, `power`). Unattended access and power actions (`lock`, `sleep`, `restart`, `shutdown`) are **disabled by default** and must be explicitly enabled by the PC owner.
+- **Capability Gating:** Every device has per-device permissions (`view`, `input`, `audio`, `clipboard`, `files`, `power`). Newly paired devices default to `['view', 'input', 'audio']`; unattended access, clipboard, files, and power actions (`lock`, `sleep`, `restart`, `shutdown`) are **explicitly opt-in**.
 
 ---
 

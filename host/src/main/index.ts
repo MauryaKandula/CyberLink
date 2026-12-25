@@ -13,6 +13,7 @@ import {
   globalShortcut,
   ipcMain,
   nativeImage,
+  powerSaveBlocker,
   safeStorage,
   screen,
 } from 'electron';
@@ -28,6 +29,7 @@ import {
   type SignalBody,
   type StreamProfileId,
 } from '../../../shared/protocol';
+import { LanDiscoveryResponder } from './discovery';
 import { FileReceiver } from './files';
 import { createInputInjector, type Bounds, type InputInjector } from './input';
 import { listHostMonitors, type HostMonitor } from './monitors';
@@ -38,6 +40,7 @@ import { FileHostStore, createSafeStorageProtector } from './store';
 import { TelemetrySampler } from './telemetry';
 import type {
   ActiveSessionInfo,
+  ApprovalDecision,
   ApprovalRequest,
   HostSettings,
   LanAddress,
@@ -144,15 +147,27 @@ async function main(): Promise<void> {
   let overlayWin: BrowserWindow | null = null;
   let tray: Tray | null = null;
   let isQuitting = false;
-  let pendingApproval: { req: ApprovalRequest; resolve: (ok: boolean) => void } | null = null;
+  let powerBlockerId: number | null = null;
+  let pendingApproval: { req: ApprovalRequest; resolve: (decision: ApprovalDecision) => void } | null = null;
   let lastClipboardText = '';
   let ignoreNextClipboard = false;
 
   const runtimeSessions = new Map<string, RuntimeSession>();
   let cachedMonitors: HostMonitor[] = await listHostMonitors();
 
+  function applyKeepAwake(enabled: boolean): void {
+    if (enabled && powerBlockerId === null) {
+      powerBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+    } else if (!enabled && powerBlockerId !== null) {
+      if (powerSaveBlocker.isStarted(powerBlockerId)) {
+        powerSaveBlocker.stop(powerBlockerId);
+      }
+      powerBlockerId = null;
+    }
+  }
+
   const approver: OwnerApprover = {
-    requestApproval(req: ApprovalRequest): Promise<boolean> {
+    requestApproval(req: ApprovalRequest): Promise<ApprovalDecision> {
       return new Promise((resolve) => {
         if (pendingApproval) {
           pendingApproval.resolve(false);
@@ -168,8 +183,22 @@ async function main(): Promise<void> {
     store,
     approver,
     webRoot: resolveWebRoot(),
+    hostVersion: app.getVersion(),
     iceServers: ICE_SERVERS,
     getIceServers: () => buildIceServers(store.getSettings()),
+  });
+
+  const discovery = new LanDiscoveryResponder({
+    getInfo: () => {
+      const id = store.getIdentity();
+      return {
+        hostId: id.hostId,
+        hostName: id.hostName,
+        signalPort: signaling.port || store.getSettings().port,
+        hostVersion: app.getVersion(),
+      };
+    },
+    log: (...a) => console.log(...a),
   });
 
   const relay = new RelayClient(signaling, () => store.getIdentity());
@@ -311,8 +340,12 @@ async function main(): Promise<void> {
   function updateTrayMenu(): void {
     if (!tray) return;
     const count = runtimeSessions.size;
+    const curSettings = store.getSettings();
+    const netLabel = curSettings.internetAccessEnabled && curSettings.relayUrl
+      ? `LAN + Relay (${relay.status})`
+      : 'LAN Only';
     tray.setToolTip(
-      count > 0 ? `CyberLink Host — ${count} active session${count > 1 ? 's' : ''}` : 'CyberLink Host — Idle',
+      count > 0 ? `CyberLink Host — ${count} active session${count > 1 ? 's' : ''}` : `CyberLink Host — Idle (${netLabel})`,
     );
     const menu = Menu.buildFromTemplate([
       { label: 'Show Dashboard', click: () => showDashboard() },
@@ -324,6 +357,8 @@ async function main(): Promise<void> {
         },
       },
       { label: `Active Sessions: ${count}`, enabled: false },
+      { label: `Network: ${netLabel}`, enabled: false },
+      { label: `Keep Awake: ${curSettings.keepAwake ? 'On' : 'Off'}`, enabled: false },
       { type: 'separator' },
       {
         label: 'Disconnect All (Emergency)',
@@ -471,6 +506,7 @@ async function main(): Promise<void> {
     sendCtrl(sessionId, {
       k: 'hello',
       hostName: store.getIdentity().hostName,
+      hostVersion: app.getVersion(),
       os: `${os.type()} ${os.release()}`,
       perms: rs.sig.perms,
       monitors,
@@ -639,11 +675,16 @@ async function main(): Promise<void> {
     if (patch.launchAtLogin !== undefined && patch.launchAtLogin !== prev.launchAtLogin) {
       app.setLoginItemSettings({ openAtLogin: next.launchAtLogin });
     }
+    if (next.keepAwake !== prev.keepAwake) {
+      applyKeepAwake(next.keepAwake);
+    }
     if (next.port !== prev.port) {
       await signaling.listen(next.port, '0.0.0.0');
     }
-    if (next.relayUrl !== prev.relayUrl) {
-      relay.configure(next.relayUrl);
+    const effectiveRelay = next.internetAccessEnabled ? next.relayUrl : '';
+    const prevEffectiveRelay = prev.internetAccessEnabled ? prev.relayUrl : '';
+    if (effectiveRelay !== prevEffectiveRelay) {
+      relay.configure(effectiveRelay);
     }
     broadcastSnapshot();
     return next;
@@ -694,11 +735,11 @@ async function main(): Promise<void> {
       });
     });
   });
-  ipcMain.handle('host:respondApproval', (_e, id: string, approved: boolean) => {
+  ipcMain.handle('host:respondApproval', (_e, id: string, approved: boolean, grantUnattended?: boolean) => {
     if (pendingApproval && pendingApproval.req.id === id) {
       const { resolve } = pendingApproval;
       pendingApproval = null;
-      resolve(approved);
+      resolve({ approved: Boolean(approved), grantUnattended: Boolean(grantUnattended) });
       broadcastSnapshot();
     }
   });
@@ -739,7 +780,12 @@ async function main(): Promise<void> {
   const settings = store.getSettings();
   const boundPort = await signaling.listen(settings.port, '0.0.0.0');
   console.log(`[cyberlink-host] Signaling listening on 0.0.0.0:${boundPort}`);
-  if (settings.relayUrl) {
+  const discPort = await discovery.start();
+  if (discPort > 0) {
+    console.log(`[cyberlink-host] LAN discovery listening on UDP 0.0.0.0:${discPort}`);
+  }
+  applyKeepAwake(settings.keepAwake);
+  if (settings.internetAccessEnabled && settings.relayUrl) {
     relay.configure(settings.relayUrl);
   }
 
@@ -798,9 +844,11 @@ async function main(): Promise<void> {
     isQuitting = true;
     clearInterval(telemetryTimer);
     clearInterval(clipboardTimer);
+    applyKeepAwake(false);
     globalShortcut.unregisterAll();
     inputInjector.releaseAll();
     relay.stop();
+    await discovery.close();
     await signaling.close();
   });
 

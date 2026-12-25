@@ -2,24 +2,26 @@
 
 ## Supported Versions
 
-Only the latest release on the default branch receives security fixes.
+Only the latest release (`v1.1.0`) on the release/default branch receives security fixes.
 
 ## Reporting a Vulnerability
 
-Please do **not** open a public issue for security vulnerabilities. Instead, report them privately via GitHub Security Advisories or contact the repository maintainer directly.
+Please do **not** open a public issue for security vulnerabilities. Report them privately via GitHub Security Advisories or contact the repository maintainer directly.
 
 Include:
 - Steps to reproduce
-- Affected component (`server.ts`, frontend, or `companion/wifi_mouse_server.py`)
+- Affected component (`host/`, `shared/`, `src/`, `server.ts`, or `android/`)
 - Potential impact and any suggested remediation
 
-## Operational Security Model
+## CyberLink v1.1.0 Security Architecture
 
-- **Pairing authentication is enabled by default (`REQUIRE_PAIRING_AUTH=true`)**: Real LAN dispatch (`protocol:dispatch`, UDP `cursor:move`), `clipboard:sync`, `file:transfer`, and `screen:frame` require a valid SHA-256-hashed opaque pairing token checked via `crypto.timingSafeEqual` with scoped permissions (`input`, `screen`, `clipboard`, `files`, `power`).
-- **QR Pairing Privacy**: Generated QR links place single-use 6-digit pairing codes in the URL fragment (`#pair=...&code=...`), which browsers do not transmit in HTTP requests, access logs, or `Referer` headers. The client strips the fragment immediately upon parsing.
-- **Public Deployment Isolation (`ALLOW_LAN_BRIDGE=false`)**: Disabled by default so public servers never forward UDP/TCP packets to LAN IPv4 targets and never return fabricated LAN discovery results.
-- **Same-Origin CORS Default**: When `CORS_ORIGIN` is unset, only same-origin requests are accepted; wildcards (`*`) are ignored and unlisted cross-origin `/api/*` requests receive `403`.
-- **Optional TURN Relay**: No fake credentials are generated. Use `TURN_URLS` + `TURN_SHARED_SECRET` (RFC 5766 HMAC-SHA1 time-limited credentials, `TURN_TTL_SECONDS=3600`) when deploying coturn.
-- **Target Validation**: The Node.js bridge validates IPv4 target addresses, restricts UDP/TCP forwarding to approved protocol ports, blocks loopback and cloud metadata addresses (`127.0.0.0/8`, `169.254.169.254`, `0.0.0.0`), caps room/socket counts, enforces WebSocket payload limits, rate-limits pairing/discovery/touch routes, and verifies `screen:frame` image data URLs.
-- **Companion Receiver**: `companion/wifi_mouse_server.py` enforces optional pairing tokens across TCP `1978`, UDP `1980`, and HTTP `1979`, disables remote OS power commands unless `--allow-power` is explicitly supplied, and scopes CORS strictly to `--allowed-origin` when set.
-
+- **One-Time 80-Bit Pairing Secret:** Crockford base32 (`XXXX-XXXX-XXXX-XXXX`), single-use, 5-minute TTL, auto-rotates after 5 failed attempts. QR pairing links carry secrets only in the URL fragment (`#pair=...`), which browsers omit from HTTP requests, access logs, and `Referer` headers.
+- **Sealed Device Secrets & DPAPI Storage:** Pairing derives an ephemeral sealing key via HKDF and encrypts a fresh 256-bit device secret with XChaCha20-Poly1305. On Windows, device secrets are encrypted at rest via Electron `safeStorage` (Windows DPAPI).
+- **Least-Privilege Defaults:** Newly paired devices receive `DEFAULT_PERMISSIONS = ['view', 'input', 'audio']`. Clipboard sync, file transfers, and power actions (`lock`, `sleep`, `restart`, `shutdown`) are **not** granted by default and must be explicitly enabled per device by the PC owner.
+- **Opt-In Persistent Unattended Access:** Disabled by default. The PC owner can explicitly opt in per device during pairing or in **Host Dashboard → Devices**. Every connection still performs fresh mutual HMAC authentication and can be revoked immediately.
+- **Replay Protection & Session Expiration:** Every post-auth signaling envelope (`SDP` / `ICE`) is authenticated with direction-separated HMAC-SHA256 and strictly increasing sequence numbers (`SecureSignalChannel`), protecting DTLS fingerprints end-to-end even over an untrusted relay. Authenticated sessions enforce a server-side TTL (default 24 hours).
+- **CORS & Origin Hardening:** Host HTTP endpoints (`/api/host`, `/api/ice`) and WebSocket `/signal` reject untrusted public origins with `403`, allowing only same-origin, `capacitor://localhost`, and private RFC1918 LAN origins (no wildcard `*`).
+- **Rendezvous Relay Isolation (`server.ts`):** Enforces TOFU `hostKey` registration (preventing host impersonation), 64 KiB frame limits, per-IP connection/message rate limits, idle timeouts, and RFC 5766 HMAC-SHA1 ephemeral TURN credentials (`TURN_SHARED_SECRET`). A compromised relay cannot impersonate an authorized device or terminate E2E session authentication.
+- **Safe File Transfers:** Inbound `file` channel sanitizes filenames, blocks executable/script extensions (`BLOCKED_FILE_EXT`), enforces a 512 MiB cap, writes atomically to `Downloads\CyberLink`, and never executes received files.
+- **Android Hardening:** `android:allowBackup="false"`, `webContentsDebuggingEnabled: false`. See [docs/SECURITY.md](docs/SECURITY.md) for the WebView mixed-content LAN WebSocket model.
+- **OS Security Boundaries:** CyberLink does **not** bypass Windows lock screens, UAC prompts, or secure desktops. Emergency disconnect is always available via `Ctrl+Alt+Shift+X`, the always-on-top `setContentProtection(true)` overlay pill, or the system tray menu.

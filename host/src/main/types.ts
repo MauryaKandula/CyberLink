@@ -8,6 +8,7 @@ export interface IceServerConfig {
 
 export interface HostSettings {
   port: number;
+  internetAccessEnabled: boolean;
   relayUrl: string;
   turnUrl?: string;
   turnUsername?: string;
@@ -17,8 +18,11 @@ export interface HostSettings {
   allowFiles: boolean;
   downloadDir: string;
   launchAtLogin: boolean;
+  keepAwake: boolean;
   defaultProfile: StreamProfileId;
 }
+
+export type ApprovalDecision = boolean | { approved: boolean; grantUnattended?: boolean };
 
 export interface StoredDevice {
   deviceId: string;
@@ -58,6 +62,9 @@ export interface StreamStatsSnapshot {
   bitrateKbps: number | null;
   width: number | null;
   height: number | null;
+  encodeMs: number | null;
+  qualityLimitationReason: string | null;
+  framesDropped: number | null;
 }
 
 export interface ActiveSessionInfo {

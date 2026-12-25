@@ -14,7 +14,8 @@ contextBridge.exposeInMainWorld('cyberlinkHost', {
   disconnectAll: () => ipcRenderer.invoke('host:disconnectAll'),
   pickDownloadDir: () => ipcRenderer.invoke('host:pickDownloadDir'),
   addFirewallRule: () => ipcRenderer.invoke('host:addFirewallRule'),
-  respondApproval: (id: string, approved: boolean) => ipcRenderer.invoke('host:respondApproval', id, approved),
+  respondApproval: (id: string, approved: boolean, grantUnattended?: boolean) =>
+    ipcRenderer.invoke('host:respondApproval', id, approved, grantUnattended),
   testInput: () => ipcRenderer.invoke('host:testInput'),
   copyText: (text: string) => ipcRenderer.invoke('host:copyText', text),
   onStateUpdate: (cb: (snap: unknown) => void) => {

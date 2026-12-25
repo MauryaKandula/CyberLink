@@ -52,6 +52,7 @@ test('normalizeManualHostUrl handles IPv4, IPv6, hostnames, ports, and ws/wss UR
   assert.equal(normalizeManualHostUrl('[::1]:48123'), 'ws://[::1]:48123/signal');
   assert.equal(normalizeManualHostUrl('::1'), 'ws://[::1]:47800/signal');
   assert.equal(normalizeManualHostUrl('wss://host.example.com:8443/signal'), 'wss://host.example.com:8443/signal');
+  assert.equal(normalizeManualHostUrl('wss://relay.example.com/signal'), 'wss://relay.example.com/signal');
 
   assert.equal(normalizeManualHostUrl(''), null);
   assert.equal(normalizeManualHostUrl('999.1.1.1'), null);

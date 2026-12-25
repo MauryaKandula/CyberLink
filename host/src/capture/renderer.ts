@@ -52,6 +52,8 @@ interface PeerSession {
   statsInFlight: boolean;
   lastBytesSent: number;
   lastStatsTs: number;
+  lastEncodeTime: number;
+  lastFramesEncoded: number;
 }
 
 const sessions = new Map<string, PeerSession>();
@@ -108,7 +110,15 @@ async function acquireDesktopStream(
 function preferH264Codec(pc: RTCPeerConnection): void {
   const caps = RTCRtpSender.getCapabilities('video');
   if (!caps) return;
-  const h264 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
+  const h264All = caps.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
+  const h264Rank = (c: { sdpFmtpLine?: string }): number => {
+    const f = (c.sdpFmtpLine ?? '').toLowerCase();
+    if (f.includes('profile-level-id=42e0')) return 0; // Constrained Baseline (lowest decode latency, widest HW support)
+    if (f.includes('profile-level-id=4d00')) return 1; // Main
+    if (f.includes('profile-level-id=6400')) return 2; // High
+    return 3;
+  };
+  const h264 = [...h264All].sort((a, b) => h264Rank(a) - h264Rank(b));
   const vp9 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/vp9');
   const vp8 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/vp8');
   const rest = caps.codecs.filter((c) => {
@@ -132,10 +142,11 @@ async function applyProfileToSender(
   track: MediaStreamTrack | undefined,
   profileId: StreamProfileId,
 ): Promise<void> {
-  const p = STREAM_PROFILES[profileId];
+  const effectiveId: StreamProfileId = profileId === 'auto' ? 'balanced' : profileId;
+  const p = STREAM_PROFILES[effectiveId];
   if (track) {
     try {
-      track.contentHint = profileId === 'overdrive' || profileId === 'balanced' ? 'motion' : 'detail';
+      track.contentHint = effectiveId === 'ultra' || effectiveId === 'saver' ? 'detail' : 'motion';
     } catch { /* ignore */ }
   }
   if (!sender) return;
@@ -147,9 +158,9 @@ async function applyProfileToSender(
     params.encodings[0].maxBitrate = p.maxBitrateKbps * 1000;
     params.encodings[0].maxFramerate = p.fps;
     params.degradationPreference =
-      profileId === 'overdrive' || profileId === 'balanced'
+      effectiveId === 'overdrive' || effectiveId === 'balanced' || effectiveId === 'ghost'
         ? 'maintain-framerate'
-        : profileId === 'saver'
+        : effectiveId === 'saver' || effectiveId === 'ultra'
           ? 'maintain-resolution'
           : 'balanced';
     await sender.setParameters(params);
@@ -187,6 +198,11 @@ api.onStartSession(async (payload) => {
       api.log(
         `[capture] Stream acquired for ${payload.sessionId}: ${settings.width}x${settings.height} @ ${settings.frameRate}fps`,
       );
+      videoTrack.onended = () => {
+        api.log(`[capture] Video track ended unexpectedly for ${payload.sessionId} (display disconnected?)`);
+        cleanupSession(payload.sessionId);
+        api.sendSignal(payload.sessionId, { k: 'bye', reason: 'capture-ended' });
+      };
     }
 
     const pc = new RTCPeerConnection({ iceServers: payload.iceServers });
@@ -261,6 +277,8 @@ api.onStartSession(async (payload) => {
       remoteSet: false,
       lastBytesSent: 0,
       lastStatsTs: Date.now(),
+      lastEncodeTime: 0,
+      lastFramesEncoded: 0,
       statsInFlight: false,
       statsTimer: window.setInterval(async () => {
         if (pc.connectionState === 'closed' || ps.statsInFlight) return;
@@ -276,6 +294,16 @@ api.onStartSession(async (payload) => {
               const bitrateKbps = ps.lastBytesSent > 0 ? Math.round(((bytes - ps.lastBytesSent) * 8) / dt / 1000) : null;
               ps.lastBytesSent = bytes;
               ps.lastStatsTs = now;
+
+              const totalEnc = typeof stat.totalEncodeTime === 'number' ? stat.totalEncodeTime : 0;
+              const framesEnc = typeof stat.framesEncoded === 'number' ? stat.framesEncoded : 0;
+              let encodeMs: number | null = null;
+              if (framesEnc > ps.lastFramesEncoded && totalEnc >= ps.lastEncodeTime) {
+                encodeMs = Number((((totalEnc - ps.lastEncodeTime) / (framesEnc - ps.lastFramesEncoded)) * 1000).toFixed(2));
+              }
+              ps.lastEncodeTime = totalEnc;
+              ps.lastFramesEncoded = framesEnc;
+
               snap = {
                 encoderImplementation: (stat.encoderImplementation as string | undefined) ?? null,
                 powerEfficientEncoder:
@@ -284,6 +312,10 @@ api.onStartSession(async (payload) => {
                 bitrateKbps,
                 width: typeof stat.frameWidth === 'number' ? stat.frameWidth : null,
                 height: typeof stat.frameHeight === 'number' ? stat.frameHeight : null,
+                encodeMs,
+                qualityLimitationReason:
+                  typeof stat.qualityLimitationReason === 'string' ? stat.qualityLimitationReason : null,
+                framesDropped: typeof stat.framesDropped === 'number' ? stat.framesDropped : null,
               };
             }
           });

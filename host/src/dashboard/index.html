@@ -92,6 +92,7 @@
 
             <div class="btn-row" style="margin-top: 16px;">
               <button class="btn btn-primary" id="regenPairBtn">Generate New Code</button>
+              <button class="btn btn-ghost" id="copyPairLinkBtn">Copy Pairing Link</button>
               <button class="btn btn-ghost" id="clearPairBtn">Cancel Code</button>
             </div>
           </div>
@@ -121,6 +122,10 @@
               <label for="setPort">Signaling Port (TCP)</label>
               <input id="setPort" type="number" min="1024" max="65535" />
             </div>
+            <label class="toggle-row" style="margin-top: 8px; margin-bottom: 10px;">
+              <span>Enable outside-home Internet Access (Relay)</span>
+              <input type="checkbox" id="setInternetAccess" />
+            </label>
             <div class="field">
               <label for="setRelayUrl">Rendezvous Relay URL (optional)</label>
               <input id="setRelayUrl" type="text" placeholder="wss://relay.example.com/relay" />
@@ -140,15 +145,21 @@
             <div class="field">
               <label for="setProfile">Default Stream Profile</label>
               <select id="setProfile">
+                <option value="auto">AUTO (Dynamic 540p–1080p60)</option>
                 <option value="ghost">GHOST (720p60, 4 Mbps)</option>
                 <option value="balanced">BALANCED (1080p60, 15 Mbps)</option>
                 <option value="overdrive">OVERDRIVE (1440p120, 40 Mbps)</option>
+                <option value="ultra">ULTRA (4K60, 50 Mbps)</option>
                 <option value="saver">MOBILE DATA (540p30, 1.2 Mbps)</option>
               </select>
             </div>
             <label class="toggle-row">
               <span>Launch CyberLink Host at Windows login</span>
               <input type="checkbox" id="setLaunchAtLogin" />
+            </label>
+            <label class="toggle-row" style="margin-top: 8px;">
+              <span>Keep PC awake (prevent sleep suspension)</span>
+              <input type="checkbox" id="setKeepAwake" />
             </label>
             <div class="btn-row" style="margin-top: 14px;">
               <button class="btn btn-primary" id="saveNetBtn">Save Network Settings</button>
@@ -212,6 +223,10 @@
         <div class="kv"><span>Fingerprint</span><strong class="mono" id="approvalFingerprint">—</strong></div>
         <div class="kv"><span>Timeout</span><strong class="mono" id="approvalCountdown">60s</strong></div>
       </div>
+      <label class="toggle-row hidden" id="approveUnattendedWrap" style="margin: 0 0 14px 0;">
+        <span>Trust this device for persistent unattended access (skip future approval prompts)</span>
+        <input type="checkbox" id="approveUnattended" />
+      </label>
       <div class="btn-row">
         <button class="btn btn-primary" id="approveBtn">Allow</button>
         <button class="btn btn-danger" id="denyBtn">Deny</button>

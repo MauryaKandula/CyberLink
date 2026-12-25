@@ -2,24 +2,59 @@ param(
     [ValidateSet('debug', 'release')]
     [string]$Variant = 'debug',
     [string]$JavaHome = $env:JAVA_HOME,
+    [string]$AndroidSdk = $env:ANDROID_HOME,
     [switch]$SkipWebBuild,
     [switch]$SkipBundle
 )
 
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$DefaultJdk = 'C:\Users\maury\.gemini\antigravity\scratch\tools\jdk-21.0.13.1+2'
 
+# Auto-detect JDK 21+
 if ([string]::IsNullOrWhiteSpace($JavaHome)) {
-    if (Test-Path $DefaultJdk) {
-        $JavaHome = $DefaultJdk
+    $javaCmd = Get-Command java -ErrorAction SilentlyContinue
+    if ($javaCmd) {
+        $JavaHome = Split-Path -Parent (Split-Path -Parent $javaCmd.Source)
     } else {
-        throw 'JAVA_HOME is not set and default portable JDK was not found.'
+        $candidates = @(
+            'C:\Program Files\Eclipse Adoptium\jdk-21*',
+            'C:\Program Files\Java\jdk-21*',
+            'C:\Program Files\Microsoft\jdk-21*'
+        )
+        foreach ($pattern in $candidates) {
+            $hit = Get-Item $pattern -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($hit) { $JavaHome = $hit.FullName; break }
+        }
     }
+}
+
+if ([string]::IsNullOrWhiteSpace($JavaHome) -or -not (Test-Path (Join-Path $JavaHome 'bin\java.exe'))) {
+    throw 'JDK 21+ not found. Set JAVA_HOME or install Temurin JDK 21 before building Android artifacts.'
 }
 
 $env:JAVA_HOME = $JavaHome
 $env:Path = "$JavaHome\bin;$env:Path"
+
+# Auto-detect Android SDK
+if ([string]::IsNullOrWhiteSpace($AndroidSdk)) {
+    $AndroidSdk = $env:ANDROID_SDK_ROOT
+}
+if ([string]::IsNullOrWhiteSpace($AndroidSdk)) {
+    $sdkCandidates = @(
+        (Join-Path $env:LOCALAPPDATA 'Android\Sdk'),
+        'C:\Android\Sdk',
+        'D:\Android\Sdk'
+    )
+    foreach ($p in $sdkCandidates) {
+        if ($p -and (Test-Path $p)) { $AndroidSdk = $p; break }
+    }
+}
+if (-not [string]::IsNullOrWhiteSpace($AndroidSdk) -and (Test-Path $AndroidSdk)) {
+    $env:ANDROID_HOME = $AndroidSdk
+    $env:ANDROID_SDK_ROOT = $AndroidSdk
+} else {
+    Write-Warning 'ANDROID_HOME / Android SDK not detected; Gradle may fail unless android/local.properties defines sdk.dir.'
+}
 
 Push-Location $RepoRoot
 try {

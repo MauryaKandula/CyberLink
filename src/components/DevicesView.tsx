@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Monitor,
   Plus,
+  RefreshCw,
   Settings,
   Trash2,
   ArrowUpRight,
@@ -11,6 +12,7 @@ import {
   Clock,
   Globe,
 } from 'lucide-react';
+import { normalizeManualHostUrl, probeHostEndpoint, type HostProbeResult } from '../net';
 import type { SavedHost } from '../net/types';
 import { playUiFeedback } from '../utils/feedback';
 import { usePWAInstall } from '../utils/usePWAInstall';
@@ -19,7 +21,7 @@ interface DevicesViewProps {
   hosts: SavedHost[];
   loading: boolean;
   onConnect: (host: SavedHost) => void;
-  onUpdateRelay?: (host: SavedHost, relayUrl: string) => void;
+  onUpdateEndpoints?: (host: SavedHost, patch: { url?: string; relayUrl?: string }) => void;
   onRemove: (hostId: string) => void;
   onOpenPair: () => void;
   onOpenSettings: () => void;
@@ -63,15 +65,39 @@ export function DevicesView({
   hosts,
   loading,
   onConnect,
-  onUpdateRelay,
+  onUpdateEndpoints,
   onRemove,
   onOpenPair,
   onOpenSettings,
 }: DevicesViewProps) {
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
-  const [editingRelayId, setEditingRelayId] = useState<string | null>(null);
+  const [editingHostId, setEditingHostId] = useState<string | null>(null);
+  const [urlDraft, setUrlDraft] = useState('');
   const [relayDraft, setRelayDraft] = useState('');
+  const [probes, setProbes] = useState<Record<string, HostProbeResult>>({});
+  const [probing, setProbing] = useState(false);
   const { isInstallable, isInstalled, install } = usePWAInstall();
+
+  const runProbes = useCallback(async (list: SavedHost[]) => {
+    if (list.length === 0) return;
+    setProbing(true);
+    try {
+      const results = await Promise.all(
+        list.map(async (h) => [h.hostId, await probeHostEndpoint(h.url, 1500)] as const)
+      );
+      setProbes((prev) => {
+        const next = { ...prev };
+        for (const [id, r] of results) next[id] = r;
+        return next;
+      });
+    } finally {
+      setProbing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void runProbes(hosts);
+  }, [hosts, runProbes]);
 
   return (
     <div className="cl-shell cl-atmosphere min-h-[100dvh] flex flex-col max-w-3xl mx-auto px-4 sm:px-6 py-6">
@@ -90,6 +116,20 @@ export function DevicesView({
         </div>
 
         <div className="flex items-center gap-2">
+          {hosts.length > 0 && (
+            <button
+              type="button"
+              aria-label="Refresh host status"
+              title="Refresh LAN host status"
+              onClick={() => {
+                playUiFeedback('click');
+                void runProbes(hosts);
+              }}
+              className="cl-btn w-11 h-11 rounded-xl cl-card flex items-center justify-center text-[var(--cl-text-muted)] hover:text-[var(--cl-text)]"
+            >
+              <RefreshCw className={`w-4 h-4 ${probing ? 'animate-spin text-[var(--cl-accent)]' : ''}`} />
+            </button>
+          )}
           {isInstallable && !isInstalled && (
             <button
               type="button"
@@ -161,8 +201,10 @@ export function DevicesView({
           <div className="grid grid-cols-1 gap-3">
             {hosts.map((host) => {
               const isConfirming = confirmRemoveId === host.hostId;
-              const isEditingRelay = editingRelayId === host.hostId;
+              const isEditing = editingHostId === host.hostId;
               const hasRelay = Boolean(host.relayUrl && host.relayUrl.trim());
+              const probe = probes[host.hostId];
+              const isOnline = probe?.online === true;
               return (
                 <motion.div
                   key={host.hostId}
@@ -171,8 +213,14 @@ export function DevicesView({
                 >
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="flex items-start gap-3.5 min-w-0">
-                    <div className="w-11 h-11 rounded-xl bg-[var(--cl-surface-elevated)] border border-[var(--cl-hairline)] flex items-center justify-center shrink-0">
+                    <div className="relative w-11 h-11 rounded-xl bg-[var(--cl-surface-elevated)] border border-[var(--cl-hairline)] flex items-center justify-center shrink-0">
                       <Monitor className="w-5 h-5 text-[var(--cl-accent)]" />
+                      <span
+                        aria-hidden="true"
+                        className={`absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full border-2 border-[var(--cl-surface)] ${
+                          isOnline ? 'bg-[var(--cl-emerald)]' : 'bg-white/25'
+                        }`}
+                      />
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
@@ -183,6 +231,19 @@ export function DevicesView({
                           className="w-4 h-4 text-[var(--cl-emerald)] shrink-0"
                           aria-label="Authenticated pair"
                         />
+                        <span
+                          className={`text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded-full border ${
+                            isOnline
+                              ? 'border-[rgba(16,185,129,0.45)] text-[var(--cl-emerald)]'
+                              : 'border-[var(--cl-hairline)] text-[var(--cl-text-muted)]'
+                          }`}
+                        >
+                          {isOnline
+                            ? `ONLINE${probe.rttMs !== null ? ` · ${probe.rttMs}ms` : ''}`
+                            : hasRelay
+                              ? 'LAN OFFLINE'
+                              : 'OFFLINE'}
+                        </span>
                         <span
                           className={`text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded-full border ${
                             hasRelay
@@ -232,22 +293,23 @@ export function DevicesView({
                       </>
                     ) : (
                       <>
-                        {onUpdateRelay && (
+                        {onUpdateEndpoints && (
                           <button
                             type="button"
-                            aria-label={`Configure remote relay for ${host.hostName}`}
-                            title="Configure Mobile Data / Relay URL"
+                            aria-label={`Configure endpoints for ${host.hostName}`}
+                            title="Edit LAN IP or Mobile Data Relay URL"
                             onClick={() => {
                               playUiFeedback('click');
-                              if (isEditingRelay) {
-                                setEditingRelayId(null);
+                              if (isEditing) {
+                                setEditingHostId(null);
                               } else {
+                                setUrlDraft(host.url);
                                 setRelayDraft(host.relayUrl ?? '');
-                                setEditingRelayId(host.hostId);
+                                setEditingHostId(host.hostId);
                               }
                             }}
                             className={`cl-btn w-11 h-11 rounded-xl cl-card flex items-center justify-center ${
-                              isEditingRelay || hasRelay
+                              isEditing || hasRelay
                                 ? 'text-[var(--cl-accent)]'
                                 : 'text-[var(--cl-text-muted)] hover:text-[var(--cl-text)]'
                             }`}
@@ -282,35 +344,50 @@ export function DevicesView({
                   </div>
                   </div>
 
-                  {isEditingRelay && onUpdateRelay && (
-                    <div className="pt-3 border-t border-[var(--cl-hairline)] flex flex-col gap-2">
-                      <label className="text-[11px] font-mono uppercase tracking-wider text-[var(--cl-text-muted)]">
-                        Mobile Data / Relay URL (optional)
-                      </label>
-                      <div className="flex flex-col sm:flex-row gap-2">
+                  {isEditing && onUpdateEndpoints && (
+                    <div className="pt-3 border-t border-[var(--cl-hairline)] flex flex-col gap-2.5">
+                      <div>
+                        <label className="text-[11px] font-mono uppercase tracking-wider text-[var(--cl-text-muted)] block mb-1">
+                          Direct LAN IP or Signaling URL
+                        </label>
+                        <input
+                          type="text"
+                          value={urlDraft}
+                          onChange={(e) => setUrlDraft(e.target.value)}
+                          placeholder="ws://192.168.1.20:47800/signal"
+                          className="w-full px-3 py-2.5 rounded-xl bg-[var(--cl-bg)] border border-[var(--cl-border)] text-sm font-mono text-[var(--cl-text)] placeholder:text-[var(--cl-text-muted)]/60 focus:outline-none focus:border-[var(--cl-accent)]"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] font-mono uppercase tracking-wider text-[var(--cl-text-muted)] block mb-1">
+                          Mobile Data / Relay URL (optional)
+                        </label>
                         <input
                           type="text"
                           value={relayDraft}
                           onChange={(e) => setRelayDraft(e.target.value)}
-                          placeholder="wss://your-relay.onrender.com/relay"
-                          className="flex-1 px-3 py-2.5 rounded-xl bg-[var(--cl-bg)] border border-[var(--cl-border)] text-sm font-mono text-[var(--cl-text)] placeholder:text-[var(--cl-text-muted)]/60 focus:outline-none focus:border-[var(--cl-accent)]"
+                          placeholder="wss://your-relay.example.com/relay"
+                          className="w-full px-3 py-2.5 rounded-xl bg-[var(--cl-bg)] border border-[var(--cl-border)] text-sm font-mono text-[var(--cl-text)] placeholder:text-[var(--cl-text-muted)]/60 focus:outline-none focus:border-[var(--cl-accent)]"
                         />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <p className="text-[11px] text-[var(--cl-text-muted)]">
+                          Direct Wi-Fi LAN is always tried first; Relay is used automatically when away.
+                        </p>
                         <button
                           type="button"
                           onClick={() => {
                             playUiFeedback('click');
-                            const normalized = normalizeRelayInput(relayDraft);
-                            onUpdateRelay(host, normalized);
-                            setEditingRelayId(null);
+                            const normalizedUrl = normalizeManualHostUrl(urlDraft) ?? host.url;
+                            const normalizedRelay = normalizeRelayInput(relayDraft);
+                            onUpdateEndpoints(host, { url: normalizedUrl, relayUrl: normalizedRelay });
+                            setEditingHostId(null);
                           }}
-                          className="cl-btn px-4 min-h-[40px] rounded-xl bg-[var(--cl-accent)] text-[var(--cl-accent-contrast)] text-xs font-semibold"
+                          className="cl-btn shrink-0 px-4 min-h-[40px] rounded-xl bg-[var(--cl-accent)] text-[var(--cl-accent-contrast)] text-xs font-semibold"
                         >
-                          Save Relay
+                          Save
                         </button>
                       </div>
-                      <p className="text-[11px] text-[var(--cl-text-muted)]">
-                        Wi-Fi LAN is always tried first; Relay is used automatically on mobile data. Leave blank to clear.
-                      </p>
                     </div>
                   )}
                 </motion.div>

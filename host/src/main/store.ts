@@ -28,6 +28,7 @@ interface PersistedData {
 export function defaultSettings(homedir = os.homedir()): HostSettings {
   return {
     port: DEFAULT_HOST_PORT,
+    internetAccessEnabled: false,
     relayUrl: '',
     turnUrl: '',
     turnUsername: '',
@@ -42,6 +43,7 @@ export function defaultSettings(homedir = os.homedir()): HostSettings {
     allowFiles: true,
     downloadDir: path.join(homedir, 'Downloads', 'CyberLink'),
     launchAtLogin: false,
+    keepAwake: false,
     defaultProfile: 'balanced',
   };
 }
@@ -140,6 +142,11 @@ export class FileHostStore implements IHostStore {
           settings: {
             ...defaults,
             ...(raw.settings ?? {}),
+            internetAccessEnabled:
+              typeof raw.settings?.internetAccessEnabled === 'boolean'
+                ? raw.settings.internetAccessEnabled
+                : Boolean(raw.settings?.relayUrl?.trim()),
+            keepAwake: Boolean(raw.settings?.keepAwake),
             powerActions: {
               ...defaults.powerActions,
               ...(raw.settings?.powerActions ?? {}),
@@ -209,6 +216,8 @@ export class FileHostStore implements IHostStore {
     if (typeof next.port !== 'number' || !Number.isInteger(next.port) || next.port < 1024 || next.port > 65535) {
       next.port = this.data.settings.port;
     }
+    next.internetAccessEnabled = Boolean(next.internetAccessEnabled);
+    next.keepAwake = Boolean(next.keepAwake);
     next.relayUrl = (next.relayUrl ?? '').trim();
     next.turnUrl = (next.turnUrl ?? '').trim();
     next.turnUsername = (next.turnUsername ?? '').trim();

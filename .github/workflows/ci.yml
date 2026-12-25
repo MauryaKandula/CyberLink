@@ -63,5 +63,7 @@ jobs:
           }
           cd host
           npm ci --no-audit --no-fund
+          npm run lint
           npm test
+          npx tsx --test src/main/input/input.test.ts
           npm run build

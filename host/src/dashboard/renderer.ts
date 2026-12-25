@@ -34,7 +34,7 @@ interface HostBridge {
   disconnectAll(): Promise<void>;
   pickDownloadDir(): Promise<string | null>;
   addFirewallRule(): Promise<{ ok: boolean; message: string }>;
-  respondApproval(id: string, approved: boolean): Promise<void>;
+  respondApproval(id: string, approved: boolean, grantUnattended?: boolean): Promise<void>;
   testInput(): Promise<{ available: boolean; gamepadMode: string }>;
   copyText(text: string): Promise<void>;
   onStateUpdate(cb: (snap: HostSnapshot) => void): () => void;
@@ -50,6 +50,7 @@ const api = window.cyberlinkHost;
 let currentSnap: HostSnapshot | null = null;
 let selectedIp = '';
 let lastQrKey = '';
+let lastPairLinkUrl = '';
 
 // Navigation
 document.querySelectorAll<HTMLButtonElement>('.nav-btn').forEach((btn) => {
@@ -93,22 +94,28 @@ async function renderPairQr(snap: HostSnapshot): Promise<void> {
     img.classList.add('hidden');
     empty.classList.remove('hidden');
     lastQrKey = '';
+    lastPairLinkUrl = '';
     return;
   }
 
   codeEl.textContent = snap.pair.code;
-  const qrKey = `${selectedIp}:${snap.settings.port}:${snap.pair.code}`;
+  const relayForQr = snap.settings.internetAccessEnabled && snap.settings.relayUrl ? snap.settings.relayUrl : '';
+  const qrKey = `${selectedIp}:${snap.settings.port}:${snap.pair.code}:${relayForQr}`;
   if (qrKey === lastQrKey) return;
   lastQrKey = qrKey;
 
-  const payload = {
+  const payload: Record<string, string> = {
     u: `ws://${selectedIp}:${snap.settings.port}/signal`,
     c: snap.pair.code,
     n: snap.identity.hostName,
     h: snap.identity.hostId,
   };
+  if (relayForQr) {
+    payload.r = relayForQr;
+  }
   const encoded = b64u(utf8.encode(JSON.stringify(payload)));
   const qrUrl = `http://${selectedIp}:${snap.settings.port}/#pair=${encoded}`;
+  lastPairLinkUrl = qrUrl;
   const dataUrl = await api.makeQrDataUrl(qrUrl);
   img.src = dataUrl;
   img.classList.remove('hidden');
@@ -149,8 +156,8 @@ function renderStatus(snap: HostSnapshot): void {
     row.className = 'lan-item';
     row.innerHTML = `
       <div>
-        <div class="lan-url mono">${httpUrl}</div>
-        <div class="muted" style="font-size:11px;">${l.name}</div>
+        <div class="lan-url mono">${escHtml(httpUrl)}</div>
+        <div class="muted" style="font-size:11px;">${escHtml(l.name)}</div>
       </div>
     `;
     const copyBtn = document.createElement('button');
@@ -174,6 +181,8 @@ function renderStatus(snap: HostSnapshot): void {
       const encText = st?.encoderImplementation
         ? `${st.encoderImplementation}${st.powerEfficientEncoder ? ' (HW)' : ''}`
         : 'Negotiating...';
+      const encMsText = st?.encodeMs != null ? `${st.encodeMs.toFixed(1)} ms` : '—';
+      const limText = st?.qualityLimitationReason ?? 'none';
       const resText = st?.width && st?.height ? `${st.width}x${st.height}` : '—';
       const fpsText = st?.fps != null ? `${st.fps} fps` : '—';
       const brText = st?.bitrateKbps != null ? `${st.bitrateKbps} kbps` : '—';
@@ -187,6 +196,8 @@ function renderStatus(snap: HostSnapshot): void {
         </div>
         <div class="session-stats mono">
           <span>Encoder: ${escHtml(encText)}</span>
+          <span>Encode: ${escHtml(encMsText)}</span>
+          <span>Limit: ${escHtml(limText)}</span>
           <span>Res: ${escHtml(resText)}</span>
           <span>FPS: ${escHtml(fpsText)}</span>
           <span>Bitrate: ${escHtml(brText)}</span>
@@ -271,12 +282,14 @@ function renderSettings(snap: HostSnapshot): void {
   const s = snap.settings;
   const activeId = document.activeElement?.id;
   if (activeId !== 'setPort') (document.getElementById('setPort') as HTMLInputElement).value = String(s.port);
+  (document.getElementById('setInternetAccess') as HTMLInputElement).checked = Boolean(s.internetAccessEnabled);
   if (activeId !== 'setRelayUrl') (document.getElementById('setRelayUrl') as HTMLInputElement).value = s.relayUrl;
   if (activeId !== 'setTurnUrl') (document.getElementById('setTurnUrl') as HTMLInputElement).value = s.turnUrl ?? '';
   if (activeId !== 'setTurnUser') (document.getElementById('setTurnUser') as HTMLInputElement).value = s.turnUsername ?? '';
   if (activeId !== 'setTurnPass') (document.getElementById('setTurnPass') as HTMLInputElement).value = s.turnCredential ?? '';
   (document.getElementById('setProfile') as HTMLSelectElement).value = s.defaultProfile;
   (document.getElementById('setLaunchAtLogin') as HTMLInputElement).checked = s.launchAtLogin;
+  (document.getElementById('setKeepAwake') as HTMLInputElement).checked = Boolean(s.keepAwake);
   (document.getElementById('setUnattended') as HTMLInputElement).checked = s.allowUnattended;
   (document.getElementById('setAllowFiles') as HTMLInputElement).checked = s.allowFiles;
   (document.getElementById('setDownloadDir') as HTMLInputElement).value = s.downloadDir;
@@ -286,10 +299,12 @@ function renderSettings(snap: HostSnapshot): void {
   (document.getElementById('powShutdown') as HTMLInputElement).checked = s.powerActions.shutdown;
 }
 
+let lastApprovalId = '';
 function renderApproval(snap: HostSnapshot): void {
   const modal = document.getElementById('approvalModal')!;
   const req = snap.pendingApproval;
   if (!req) {
+    lastApprovalId = '';
     modal.classList.add('hidden');
     return;
   }
@@ -301,6 +316,19 @@ function renderApproval(snap: HostSnapshot): void {
   document.getElementById('approvalDevice')!.textContent = req.deviceName;
   document.getElementById('approvalPlatform')!.textContent = req.platform;
   document.getElementById('approvalFingerprint')!.textContent = req.fingerprint;
+  const wrap = document.getElementById('approveUnattendedWrap')!;
+  const cb = document.getElementById('approveUnattended') as HTMLInputElement;
+  if (req.kind === 'pair') {
+    wrap.classList.remove('hidden');
+    if (req.id !== lastApprovalId) {
+      cb.checked = false;
+      lastApprovalId = req.id;
+    }
+  } else {
+    wrap.classList.add('hidden');
+    cb.checked = false;
+    lastApprovalId = req.id;
+  }
   const sec = Math.max(0, Math.ceil((req.expiresAt - Date.now()) / 1000));
   document.getElementById('approvalCountdown')!.textContent = `${sec}s`;
 }
@@ -317,6 +345,9 @@ async function applySnapshot(snap: HostSnapshot): Promise<void> {
 // Button bindings
 document.getElementById('emergencyBtn')!.addEventListener('click', () => api.disconnectAll());
 document.getElementById('regenPairBtn')!.addEventListener('click', () => api.generatePairCode());
+document.getElementById('copyPairLinkBtn')!.addEventListener('click', () => {
+  if (lastPairLinkUrl) api.copyText(lastPairLinkUrl);
+});
 document.getElementById('clearPairBtn')!.addEventListener('click', () => api.clearPairCode());
 document.getElementById('pairIpSelect')!.addEventListener('change', (e) => {
   selectedIp = (e.target as HTMLSelectElement).value;
@@ -325,13 +356,22 @@ document.getElementById('pairIpSelect')!.addEventListener('change', (e) => {
 
 document.getElementById('saveNetBtn')!.addEventListener('click', async () => {
   const port = Number((document.getElementById('setPort') as HTMLInputElement).value);
+  const internetAccessEnabled = (document.getElementById('setInternetAccess') as HTMLInputElement).checked;
   const relayUrl = (document.getElementById('setRelayUrl') as HTMLInputElement).value;
   const turnUrl = (document.getElementById('setTurnUrl') as HTMLInputElement).value;
   const turnUsername = (document.getElementById('setTurnUser') as HTMLInputElement).value;
   const turnCredential = (document.getElementById('setTurnPass') as HTMLInputElement).value;
   const defaultProfile = (document.getElementById('setProfile') as HTMLSelectElement).value as StreamProfileId;
   const launchAtLogin = (document.getElementById('setLaunchAtLogin') as HTMLInputElement).checked;
-  await api.updateSettings({ port, relayUrl, turnUrl, turnUsername, turnCredential, defaultProfile, launchAtLogin });
+  const keepAwake = (document.getElementById('setKeepAwake') as HTMLInputElement).checked;
+  await api.updateSettings({ port, internetAccessEnabled, relayUrl, turnUrl, turnUsername, turnCredential, defaultProfile, launchAtLogin, keepAwake });
+});
+
+document.getElementById('setInternetAccess')!.addEventListener('change', (e) => {
+  api.updateSettings({ internetAccessEnabled: (e.target as HTMLInputElement).checked });
+});
+document.getElementById('setKeepAwake')!.addEventListener('change', (e) => {
+  api.updateSettings({ keepAwake: (e.target as HTMLInputElement).checked });
 });
 
 document.getElementById('setUnattended')!.addEventListener('change', (e) => {
@@ -370,10 +410,15 @@ document.getElementById('testInputBtn')!.addEventListener('click', async () => {
 });
 
 document.getElementById('approveBtn')!.addEventListener('click', () => {
-  if (currentSnap?.pendingApproval) api.respondApproval(currentSnap.pendingApproval.id, true);
+  if (currentSnap?.pendingApproval) {
+    const grantUnattended =
+      currentSnap.pendingApproval.kind === 'pair' &&
+      (document.getElementById('approveUnattended') as HTMLInputElement).checked;
+    api.respondApproval(currentSnap.pendingApproval.id, true, grantUnattended);
+  }
 });
 document.getElementById('denyBtn')!.addEventListener('click', () => {
-  if (currentSnap?.pendingApproval) api.respondApproval(currentSnap.pendingApproval.id, false);
+  if (currentSnap?.pendingApproval) api.respondApproval(currentSnap.pendingApproval.id, false, false);
 });
 
 setInterval(() => {

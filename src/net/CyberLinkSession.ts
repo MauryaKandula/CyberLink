@@ -27,6 +27,7 @@ import {
   unb64u,
   verifyHostAuthProof,
 } from '../../shared/secureChannel.ts';
+import { AdaptiveQualityController } from './adaptiveQuality.ts';
 import type { WebSocketConstructor, WebSocketLike } from './pairing.ts';
 import type {
   ICyberLinkSession,
@@ -157,15 +158,28 @@ export class CyberLinkSession implements ICyberLinkSession {
   // Pending file acks
   private pendingFileAcks = new Map<string, { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }>();
 
-  // Online / app resume listeners
+  // Online / app resume / network change listeners
   private removeOnlineListener: (() => void) | null = null;
+  private removeOfflineListener: (() => void) | null = null;
+  private removeConnectionListener: (() => void) | null = null;
   private removeAppListener: (() => void) | null = null;
+
+  // Adaptive quality controller (active when profile === 'auto')
+  private adaptiveQuality: AdaptiveQualityController | null = null;
+  private adaptiveEnabled = false;
 
   constructor(host: SavedHost, options: SessionOptions, deps: SessionDeps = {}) {
     this.host = host;
     this.options = options;
     this.deps = deps;
     this.deviceSecretBytes = unb64u(host.deviceSecret);
+    if (options.profile === 'auto') {
+      this.adaptiveQuality = new AdaptiveQualityController({
+        initialProfile: 'balanced',
+        allowOverdrive: Boolean(options.maxHeight && options.maxHeight >= 1440),
+      });
+      this.adaptiveEnabled = true;
+    }
   }
 
   get state(): SessionState {
@@ -270,7 +284,8 @@ export class CyberLinkSession implements ICyberLinkSession {
       ws = await this.openSocket(WsImpl, this.host.url, DIRECT_CONNECT_TIMEOUT_MS);
     } catch {
       if (this.userDisconnected || epoch !== this.connectEpoch) return;
-      if (this.host.relayUrl) {
+      const allowRelay = this.options.allowRelay !== false;
+      if (allowRelay && this.host.relayUrl) {
         try {
           ws = await this.openSocket(WsImpl, this.host.relayUrl, DIRECT_CONNECT_TIMEOUT_MS * 2);
           activeUrl = this.host.relayUrl;
@@ -428,7 +443,7 @@ export class CyberLinkSession implements ICyberLinkSession {
       const r = msg.reason || 'Authentication failed';
       if (r === 'revoked' || r === 'unknown-device') {
         this.failTerminal('revoked', r);
-      } else if (r === 'denied') {
+      } else if (r === 'denied' || r === 'owner-denied') {
         this.failTerminal('denied', r);
       } else {
         this.failTerminal('auth-failed', r);
@@ -797,7 +812,7 @@ export class CyberLinkSession implements ICyberLinkSession {
 
     this.statsTimer = setInterval(() => {
       if (this.pc !== pc || this.userDisconnected) return;
-      if (this.listeners.stats.size === 0 || this.statsInFlight) return;
+      if ((this.listeners.stats.size === 0 && !this.adaptiveEnabled) || this.statsInFlight) return;
       void this.collectStats(pc);
     }, STATS_INTERVAL_MS);
   }
@@ -925,6 +940,13 @@ export class CyberLinkSession implements ICyberLinkSession {
       };
       this.lastStats = live;
       this.emit('stats', live);
+
+      if (this.adaptiveEnabled && this.adaptiveQuality && this._state === 'streaming') {
+        const nextProfile = this.adaptiveQuality.observe(live);
+        if (nextProfile) {
+          this.sendCtrl({ k: 'profile', id: nextProfile });
+        }
+      }
     } catch {
       // Ignore stats collection failures during teardown
     } finally {
@@ -1015,11 +1037,13 @@ export class CyberLinkSession implements ICyberLinkSession {
 
   button(b: MouseButton, down: boolean): void {
     if (!this.canSendInput()) return;
+    this.flushMoves();
     this.sendCtrl({ k: 'btn', b, d: down });
   }
 
   click(b: MouseButton = 'left'): void {
     if (!this.canSendInput()) return;
+    this.flushMoves();
     this.sendCtrl({ k: 'btn', b, d: true });
     this.sendCtrl({ k: 'btn', b, d: false });
   }
@@ -1110,6 +1134,21 @@ export class CyberLinkSession implements ICyberLinkSession {
   }
 
   setProfile(id: StreamProfileId): void {
+    if (id === 'auto') {
+      if (!this.adaptiveQuality) {
+        this.adaptiveQuality = new AdaptiveQualityController({
+          initialProfile: 'balanced',
+          allowOverdrive: Boolean(this.options.maxHeight && this.options.maxHeight >= 1440),
+        });
+      } else {
+        this.adaptiveQuality.reset('balanced');
+      }
+      this.adaptiveEnabled = true;
+      this.sendCtrl({ k: 'profile', id: this.adaptiveQuality.currentProfile });
+      this.emit('profile', 'auto');
+      return;
+    }
+    this.adaptiveEnabled = false;
     this.sendCtrl({ k: 'profile', id });
   }
 
@@ -1219,14 +1258,39 @@ export class CyberLinkSession implements ICyberLinkSession {
     this.unregisterNetworkListeners();
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       const onOnline = () => this.triggerImmediateRetry();
+      const onOffline = () => this.releaseAll();
       window.addEventListener('online', onOnline);
+      window.addEventListener('offline', onOffline);
       this.removeOnlineListener = () => window.removeEventListener('online', onOnline);
+      this.removeOfflineListener = () => window.removeEventListener('offline', onOffline);
+    }
+    const navConn =
+      typeof navigator !== 'undefined'
+        ? (navigator as Navigator & { connection?: EventTarget }).connection
+        : undefined;
+    if (navConn && typeof navConn.addEventListener === 'function') {
+      const onChange = () => {
+        if (this._state === 'reconnecting') {
+          this.triggerImmediateRetry();
+        } else if (this._state === 'streaming') {
+          this.releaseAll();
+          this.sendSealed({ k: 'restart' });
+        }
+      };
+      navConn.addEventListener('change', onChange);
+      this.removeConnectionListener = () => navConn.removeEventListener('change', onChange);
     }
     try {
       if (Capacitor.isNativePlatform()) {
         const handlePromise = App.addListener('appStateChange', (state) => {
           if (state.isActive) {
-            this.triggerImmediateRetry();
+            if (this._state === 'reconnecting') {
+              this.triggerImmediateRetry();
+            } else if (this._state === 'streaming' && this.pc?.iceConnectionState === 'disconnected') {
+              this.sendSealed({ k: 'restart' });
+            }
+          } else {
+            this.releaseAll();
           }
         });
         this.removeAppListener = () => {
@@ -1242,6 +1306,14 @@ export class CyberLinkSession implements ICyberLinkSession {
     if (this.removeOnlineListener) {
       this.removeOnlineListener();
       this.removeOnlineListener = null;
+    }
+    if (this.removeOfflineListener) {
+      this.removeOfflineListener();
+      this.removeOfflineListener = null;
+    }
+    if (this.removeConnectionListener) {
+      this.removeConnectionListener();
+      this.removeConnectionListener = null;
     }
     if (this.removeAppListener) {
       this.removeAppListener();

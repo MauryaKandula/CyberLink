@@ -2,6 +2,8 @@ import type { ShortcutId, StreamProfileId } from '../../shared/protocol';
 
 export type UiProfile = 'stealth' | 'overdrive' | 'ghost';
 
+export type DoubleTapAction = 'double-click' | 'right-click';
+
 export interface AppSettings {
   uiProfile: UiProfile;
   defaultStreamProfile: StreamProfileId;
@@ -9,6 +11,8 @@ export interface AppSettings {
   trackpadSensitivity: number;
   trackpadAcceleration: boolean;
   naturalScrolling: boolean;
+  doubleTapAction: DoubleTapAction;
+  allowRemoteRelay: boolean;
   haptics: boolean;
   sounds: boolean;
   showStats: boolean;
@@ -32,11 +36,13 @@ export const DEFAULT_CUSTOM_SHORTCUTS: ShortcutId[] = [
 
 export const DEFAULT_SETTINGS: AppSettings = {
   uiProfile: 'stealth',
-  defaultStreamProfile: 'balanced',
+  defaultStreamProfile: 'auto',
   audio: true,
   trackpadSensitivity: 1.5,
   trackpadAcceleration: true,
   naturalScrolling: false,
+  doubleTapAction: 'double-click',
+  allowRemoteRelay: true,
   haptics: true,
   sounds: false,
   showStats: false,

@@ -1,7 +1,8 @@
 import React from 'react';
 import { motion } from 'motion/react';
 import { AlertTriangle, ArrowLeft, RefreshCw, ShieldAlert, WifiOff } from 'lucide-react';
-import type { SavedHost, SessionError, SessionErrorCode, SessionState } from '../net/types';
+import { diagnoseSessionError } from '../net/discovery';
+import type { SavedHost, SessionError, SessionState } from '../net/types';
 import { playUiFeedback } from '../utils/feedback';
 
 interface ConnectingViewProps {
@@ -25,58 +26,6 @@ const STATE_LABELS: Record<SessionState, { title: string; detail: string; step: 
   ended: { title: 'Session Ended', detail: 'The session has closed.', step: 0 },
 };
 
-function getErrorGuidance(code: SessionErrorCode, fallback: string): {
-  title: string;
-  guidance: string;
-  suggestRePair?: boolean;
-} {
-  switch (code) {
-    case 'unreachable':
-      return {
-        title: 'Host Unreachable',
-        guidance:
-          'Check that your phone and PC are on the same Wi-Fi, CyberLink Host is running, and Windows Firewall allows port 47800.',
-      };
-    case 'revoked':
-      return {
-        title: 'Device Revoked',
-        guidance: 'This device was removed from the host PC. Re-pair to generate a new trust key.',
-        suggestRePair: true,
-      };
-    case 'auth-failed':
-      return {
-        title: 'Authentication Failed',
-        guidance: 'Mutual HMAC verification failed. Remove and re-pair this PC.',
-        suggestRePair: true,
-      };
-    case 'denied':
-      return {
-        title: 'Access Denied',
-        guidance: 'The connection request was declined on the host PC.',
-      };
-    case 'timeout':
-      return {
-        title: 'Connection Timed Out',
-        guidance: 'The host did not respond in time. Verify it is awake and reachable.',
-      };
-    case 'protocol':
-      return {
-        title: 'Protocol Mismatch',
-        guidance: 'Update CyberLink Host and this client to matching versions.',
-      };
-    case 'webrtc-failed':
-      return {
-        title: 'Media Negotiation Failed',
-        guidance: 'WebRTC ICE/DTLS failed. Check local firewall or relay availability and retry.',
-      };
-    case 'host-ended':
-      return {
-        title: 'Session Ended by Host',
-        guidance: fallback || 'The host PC closed the remote session.',
-      };
-  }
-}
-
 export function ConnectingView({
   host,
   state,
@@ -87,7 +36,7 @@ export function ConnectingView({
 }: ConnectingViewProps) {
   const isFailed = state === 'failed' || error !== null;
   const info = STATE_LABELS[state] ?? STATE_LABELS.connecting;
-  const errInfo = error ? getErrorGuidance(error.code, error.message) : null;
+  const errInfo = error ? diagnoseSessionError(error.code, host, error.message) : null;
 
   return (
     <div className="cl-shell cl-atmosphere min-h-[100dvh] flex flex-col justify-between px-6 py-8 max-w-lg mx-auto">

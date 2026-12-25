@@ -67,6 +67,8 @@ export interface SessionOptions {
   profile: StreamProfileId;
   audio: boolean;
   monitorId?: string;
+  /** Allow fallback to configured relay URL when direct LAN is unreachable. Default: true. */
+  allowRelay?: boolean;
   /** Optional cap to the client display size (device pixels). */
   maxWidth?: number;
   maxHeight?: number;
