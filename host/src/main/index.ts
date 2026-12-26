@@ -187,15 +187,14 @@ async function main(): Promise<void> {
           pendingApproval.resolve(false);
         }
         pendingApproval = { req, resolve };
-        new Notification({
+        const n = new Notification({
           title: req.kind === 'pair' ? 'CyberLink Pairing Request' : 'CyberLink Connection Request',
-          body: `${req.deviceName} (${req.platform}) wants to connect. Open dashboard to allow or trust.`,
-        }).show();
+          body: `${req.deviceName} (${req.platform}) wants to connect. Click to allow or trust.`,
+        });
+        n.on('click', () => showDashboard());
+        n.show();
         showDashboard();
         if (dashboardWin && !dashboardWin.isDestroyed()) {
-          dashboardWin.setAlwaysOnTop(true);
-          dashboardWin.focus();
-          dashboardWin.setAlwaysOnTop(false);
           dashboardWin.flashFrame(true);
         }
         broadcastSnapshot();

@@ -14,8 +14,6 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 ENV PORT=3000
-ENV ALLOW_LAN_BRIDGE=false
-ENV REQUIRE_PAIRING_AUTH=true
 
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/package-lock.json ./package-lock.json

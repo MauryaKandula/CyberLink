@@ -1,6 +1,6 @@
 /**
  * Zero-Asset Procedural Web Audio Synthesizer & Haptic Feedback Engine
- * Generates Cyberpunk 2077 Cyberdeck tactile audio effects without external MP3/WAV files.
+ * Generates CyberLink Obsidian UI tactile audio effects without external MP3/WAV files.
  */
 
 class CyberAudioEngine {

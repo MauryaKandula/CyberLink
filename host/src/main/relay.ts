@@ -12,7 +12,9 @@ export class RelayClient extends EventEmitter {
   private ws: WebSocket | null = null;
   private url = '';
   private stopped = false;
-  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private lastPongAt = 0;
   private backoffMs = 1000;
   private readonly conns = new Map<string, {
     onMsg: Array<(raw: string) => void>;
@@ -49,6 +51,10 @@ export class RelayClient extends EventEmitter {
 
   stop(): void {
     this.stopped = true;
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -78,16 +84,32 @@ export class RelayClient extends EventEmitter {
 
     ws.on('open', () => {
       this.backoffMs = 1000;
+      this.lastPongAt = Date.now();
       const id = this.getIdentity();
       ws.send(JSON.stringify({
         t: 'relay.host',
         hostId: id.hostId,
         hostKey: id.hostKey,
       }));
+      if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = setInterval(() => {
+        if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+        if (Date.now() - this.lastPongAt > 35_000) {
+          try { ws.terminate(); } catch { /* ignore */ }
+          return;
+        }
+        try { ws.ping(); } catch { /* ignore */ }
+      }, 15_000);
+      if (typeof this.heartbeatTimer.unref === 'function') this.heartbeatTimer.unref();
       this.emit('status', 'connected');
     });
 
+    ws.on('pong', () => {
+      this.lastPongAt = Date.now();
+    });
+
     ws.on('message', (data) => {
+      this.lastPongAt = Date.now();
       let msg: RelayInbound;
       try {
         msg = JSON.parse(typeof data === 'string' ? data : data.toString('utf8')) as RelayInbound;
@@ -114,6 +136,10 @@ export class RelayClient extends EventEmitter {
     });
 
     ws.on('close', () => {
+      if (this.heartbeatTimer) {
+        clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = null;
+      }
       for (const [, conn] of this.conns) {
         for (const cb of conn.onClose) cb();
       }

@@ -1,0 +1,56 @@
+CyberLink — Third-Party Attribution, Trademark Notice & Legal Disclaimer
+=======================================================================
+
+CyberLink is licensed under the MIT License. See the LICENSE file for full terms.
+
+1. Authorized Personal Use Only
+-------------------------------
+CyberLink is designed exclusively for remote access and control of computers and
+devices that you own or have explicit authorization to administer. CyberLink:
+- Requires explicit pairing and owner consent on the host PC.
+- Does NOT include covert execution, hidden persistence, or stealth recording.
+- Does NOT bypass Windows lock screens, UAC prompts, or secure desktops.
+- Includes a visible system tray status icon, an always-on-top active-session
+  pill, and an emergency disconnect hotkey (Ctrl+Alt+Shift+X).
+
+You are responsible for complying with all applicable laws and organizational
+policies when deploying or using this software.
+
+2. Trademark Notice
+-------------------
+All product names, trademarks, and registered trademarks mentioned in this
+repository are the property of their respective owners. Use of these names is
+for identification and compatibility purposes only and does not imply
+endorsement or affiliation:
+- Microsoft, Windows, and DirectX are trademarks of Microsoft Corporation.
+- Android, Google, and Chromium are trademarks of Google LLC.
+- NVIDIA and NVENC are trademarks of NVIDIA Corporation.
+- Samsung, Galaxy, DeX, and S Pen are trademarks of Samsung Electronics Co., Ltd.
+- Moonlight, Parsec, RustDesk, AnyDesk, and Tailscale are trademarks of their
+  respective owners.
+
+3. Open-Source Third-Party Software
+-----------------------------------
+CyberLink builds on open-source software including, but not limited to:
+- Electron (MIT License) — https://www.electronjs.org/
+- Chromium (BSD-3-Clause License) — https://www.chromium.org/
+- React & React DOM (MIT License) — https://react.dev/
+- Capacitor (MIT License) — https://capacitorjs.com/
+- @noble/ciphers & @noble/hashes (MIT License) — https://paulmillr.com/noble/
+- koffi (MIT License) — https://koffi.dev/
+- ws (MIT License) — https://github.com/websockets/ws
+- Express (MIT License) — https://expressjs.com/
+- Tailwind CSS (MIT License) — https://tailwindcss.com/
+- Lucide React (ISC License) — https://lucide.dev/
+- Motion (MIT License) — https://motion.dev/
+- node-qrcode (MIT License) — https://github.com/soldair/node-qrcode
+- jsQR (Apache-2.0 License) — https://github.com/cozmo/jsQR
+- Vite (MIT License) — https://vite.dev/
+
+Electron redistributions also ship LICENSE.electron.txt and
+LICENSES.chromium.html inside the installed Windows Host directory.
+
+4. Warranty Disclaimer
+----------------------
+This software is provided "AS IS", without warranty of any kind, express or
+implied. See LICENSE for the complete limitation of liability.

@@ -100,17 +100,29 @@ test('relay forwards messages, enforces TOFU hostKey, propagates closes, and enf
     const clientRecv = await clientRecvPromise;
     assert.deepEqual(clientRecv, { t: 'auth.challenge', hostId });
 
-    // 5. Host reconnects with same key -> replaces old socket, client stays connected
+    // 5. Host reconnects with same key -> replaces old socket and cleanly closes stale clients (1001)
     const hostWs2 = new WebSocket(relayUrl);
     await waitOpen(hostWs2);
     const oldHostClosedPromise = waitClose(hostWs);
+    const staleClientClosedPromise = waitClose(clientWs);
     hostWs2.send(JSON.stringify({ t: 'relay.host', hostId, hostKey }));
     await oldHostClosedPromise;
+    const staleClose = await staleClientClosedPromise;
+    assert.equal(staleClose.code, 1001);
+
+    // 5b. Fresh client connects cleanly to the reconnected host
+    const clientWs2 = new WebSocket(relayUrl);
+    await waitOpen(clientWs2);
+    const host2OpenPromise = nextMessage(hostWs2);
+    clientWs2.send(JSON.stringify({ t: 'relay.client', hostId }));
+    const openMsg2 = await host2OpenPromise;
+    assert.equal(openMsg2.t, 'relay.open');
+    const connId2 = openMsg2.connId as string;
 
     const host2Forwarded = nextMessage(hostWs2);
-    clientWs.send(JSON.stringify({ ping: 123 }));
+    clientWs2.send(JSON.stringify({ ping: 123 }));
     const fwd2 = await host2Forwarded;
-    assert.deepEqual(fwd2, { t: 'relay.msg', connId, m: { ping: 123 } });
+    assert.deepEqual(fwd2, { t: 'relay.msg', connId: connId2, m: { ping: 123 } });
 
     // 6. Frame size limit (> 64 KiB rejected)
     const oversizedClient = new WebSocket(relayUrl);
@@ -123,8 +135,8 @@ test('relay forwards messages, enforces TOFU hostKey, propagates closes, and enf
     assert.equal(overResult.code, 1009);
 
     // 7. Close propagation (host -> client)
-    const clientClosedByHost = waitClose(clientWs);
-    hostWs2.send(JSON.stringify({ t: 'relay.close', connId }));
+    const clientClosedByHost = waitClose(clientWs2);
+    hostWs2.send(JSON.stringify({ t: 'relay.close', connId: connId2 }));
     await clientClosedByHost;
 
     hostWs2.close();

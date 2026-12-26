@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Suggest an improvement or new mode for CYBERDECK 2077
+about: Suggest an improvement or new capability for CyberLink
 title: "[Feature]: "
 labels: enhancement
 ---
@@ -9,7 +9,7 @@ labels: enhancement
 What would you like to do that isn't easy today?
 
 ## Proposed Solution
-Describe the workflow, control, or protocol addition you'd like to see.
+Describe the workflow, control, streaming profile, or protocol improvement you'd like to see.
 
 ## Additional Context
-Screenshots, device details, or protocol notes.
+Device details, screenshots, benchmarks, or protocol notes.

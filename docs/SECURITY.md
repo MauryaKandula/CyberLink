@@ -1,4 +1,4 @@
-# CyberLink Android Security Model
+# CyberLink Android Security Model (`v1.2.0`)
 
 ## WebView Mixed Content & LAN Cleartext WebSocket (`ws://<LAN-PC>:47800`)
 
@@ -9,9 +9,9 @@ Because the CyberLink Windows host on the user's local network listens on a plai
 - `android.allowMixedContent: true` and `server.cleartext: true` in `capacitor.config.ts`
 - `android:usesCleartextTraffic="true"` in `android/app/src/main/AndroidManifest.xml`
 
-### Why This Is Safe
-
-1. **Application-layer HMAC authentication**: All control and pairing messages over the LAN WebSocket are authenticated using scoped pairing tokens and HMAC verification rather than relying on transport-layer TLS alone.
-2. **WebRTC DTLS-SRTP encryption**: Remote screen video, audio, and low-latency input data channels are end-to-end encrypted by WebRTC DTLS/SRTP after signaling completes.
-3. **No unauthenticated LAN bridge**: The remote relay server keeps `ALLOW_LAN_BRIDGE=false` and never proxies arbitrary LAN traffic.
-4. **Release hardening**: `android.webContentsDebuggingEnabled` is set to `false` for release builds.
+### Security Protections in Place
+1. **End-to-End Authenticated Signaling:** All post-auth SDP/ICE messages over LAN or relay WebSockets are wrapped in `SecureSignalChannel` (monotonic sequence + direction-separated HMAC-SHA256) keyed from the paired device secret.
+2. **WebRTC DTLS-SRTP Encryption:** Remote screen video, audio, and low-latency data channels are encrypted end-to-end by DTLS/SRTP.
+3. **Hardware-Backed Credential Storage (`SecureVaultPlugin`):** Device secrets are encrypted at rest with `AndroidKeyStore` AES-256-GCM (`android:allowBackup="false"`). Legacy plaintext keys are wiped once encrypted migration completes.
+4. **Post-Auth DHCP Discovery Persistence:** UDP `47801` discovery announcements are validated (`port 1..65535`) and never persisted to saved hosts until mutual HMAC host authentication (`auth.ok`) succeeds.
+5. **Release Hardening:** `android.webContentsDebuggingEnabled` is `false`.

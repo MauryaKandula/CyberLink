@@ -1,28 +1,51 @@
-# Contributing to CYBERDECK 2077
+# Contributing to CyberLink
 
-Thank you for helping improve this open-source project!
+Thank you for helping improve **CyberLink**! Contributions for performance, reliability, security, Android/Windows ergonomics, and documentation are warmly welcomed.
 
 ## Development Setup
 
+### Web Client & Relay Server (Node.js >= 22)
 ```bash
 npm install
 npm run dev
 ```
 
+### Windows Host (Electron 35 + Win32 `SendInput`)
+```bash
+cd host
+npm install
+npm run build
+npm start
+```
+
+### Android Client (Capacitor 9)
+- Requires **Node.js >= 24** for `@capacitor/cli` v9, **JDK 21**, and **Android SDK**.
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build-android.ps1 -Variant debug
+```
+
 ## Before Opening a Pull Request
 
-Please make sure all checks pass locally:
+Ensure all checks pass locally:
 
 ```bash
+# Root client, shared protocol & relay
 npm run lint
 npm test
 npm run build
-python3 -m py_compile companion/wifi_mouse_server.py
+
+# Windows host
+cd host
+npm run lint
+npm test
+npx tsx --test src/main/input/input.test.ts
+npm run build
 ```
 
-## Guidelines
+## Engineering Guidelines
 
-- Keep protocol encoding/parsing and coordinate math in pure modules under `src/utils/` with unit tests in `*.test.ts`.
-- Never commit secrets, `.env` files, or generated build outputs (`dist/`, `dev-dist/`).
-- Validate all untrusted network inputs on the server side (`server.ts` and `companion/wifi_mouse_server.py`).
-- Keep UI controls accessible with clear labels and keyboard/touch-friendly hit targets.
+- **Preserve the Obsidian UI:** Keep visual changes focused on clarity, responsiveness, and ergonomics.
+- **Security First:** Never commit secrets, keystores, `.env` files, or build artifacts (`dist/`, `release-*/`). Maintain least-privilege defaults (`['view', 'input', 'audio']`), fresh mutual HMAC auth, and OS security boundaries (no lock-screen/UAC bypass).
+- **Validate All Untrusted Input:** Check every signaling, `ctrl`, `file`, and UDP discovery message strictly at the boundary.
+- **Honest Benchmarks Only:** Never fabricate latency, FPS, or hardware-acceleration numbers. Note the exact CPU/GPU/phone used when sharing measurements.
+- **Code of Conduct:** By participating, you agree to abide by our [Code of Conduct](CODE_OF_CONDUCT.md).

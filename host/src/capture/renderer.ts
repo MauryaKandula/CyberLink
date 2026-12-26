@@ -415,8 +415,16 @@ api.onStartSession(async (payload) => {
     sessions.set(payload.sessionId, ps);
 
     const rawOffer = await pc.createOffer();
+    if ((sessionGen.get(payload.sessionId) ?? 0) !== myGen) {
+      cleanupSession(payload.sessionId);
+      return;
+    }
     const tunedOfferSdp = rawOffer.sdp ? tuneForProfile(rawOffer.sdp, payload.profile) : '';
     await pc.setLocalDescription({ type: 'offer', sdp: tunedOfferSdp });
+    if ((sessionGen.get(payload.sessionId) ?? 0) !== myGen) {
+      cleanupSession(payload.sessionId);
+      return;
+    }
     await applyProfileToSender(videoSender, videoTrack, payload.profile);
     if (tunedOfferSdp) {
       const hasH264 = /H264/i.test(tunedOfferSdp);

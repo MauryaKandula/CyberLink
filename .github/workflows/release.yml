@@ -69,7 +69,7 @@ jobs:
           cd host
           npm ci --no-audit --no-fund
           npm run dist
-          Get-ChildItem -Path release -File -ErrorAction SilentlyContinue | ForEach-Object {
+          Get-ChildItem -Path release -Filter "*.exe" -File -ErrorAction SilentlyContinue | ForEach-Object {
             $dstName = $_.Name -replace ' ', '-'
             Copy-Item -Path $_.FullName -Destination (Join-Path "../release" $dstName) -Force
           }
@@ -145,11 +145,14 @@ jobs:
             cp app/build/outputs/apk/release/app-release.apk ../release/cyberlink-${{ github.ref_name }}-release.apk
             cp app/build/outputs/bundle/release/app-release.aab ../release/cyberlink-${{ github.ref_name }}-release.aab
           else
-            echo "Signing secrets not configured; building unsigned release + debug APK."
-            ./gradlew assembleDebug assembleRelease
+            echo "Signing secrets not configured; building debug + unsigned release APK & AAB."
+            ./gradlew assembleDebug assembleRelease bundleRelease
             cp app/build/outputs/apk/debug/app-debug.apk ../release/cyberlink-${{ github.ref_name }}-debug.apk
             if [ -f app/build/outputs/apk/release/app-release-unsigned.apk ]; then
               cp app/build/outputs/apk/release/app-release-unsigned.apk ../release/cyberlink-${{ github.ref_name }}-release-unsigned.apk
+            fi
+            if [ -f app/build/outputs/bundle/release/app-release.aab ]; then
+              cp app/build/outputs/bundle/release/app-release.aab ../release/cyberlink-${{ github.ref_name }}-release-unsigned.aab
             fi
           fi
 

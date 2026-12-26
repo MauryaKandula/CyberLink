@@ -144,11 +144,17 @@ export class FileReceiver {
     const cur = this.current;
     if (!cur) return;
     this.current = null;
+    const partPath = cur.partPath;
+    cur.stream.once('close', () => {
+      try {
+        if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+      } catch { /* ignore */ }
+    });
     try {
       cur.stream.destroy();
     } catch { /* ignore */ }
     try {
-      if (fs.existsSync(cur.partPath)) fs.unlinkSync(cur.partPath);
+      if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
     } catch { /* ignore */ }
     this.sendCtrl({ k: 'file.ack', id: cur.id, ok: false, reason });
   }

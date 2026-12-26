@@ -251,6 +251,14 @@ export function createRelayServer(options: RelayServerOptions = {}): RelayServer
               return;
             }
             const oldWs = existing.ws;
+            // Cleanly close and clear stale clients tied to the old host socket
+            // so orphaned clients never hang waiting on dead connIds.
+            for (const clientWs of existing.clients.values()) {
+              if (clientWs.readyState === WebSocket.OPEN) {
+                try { clientWs.close(1001, 'Host reconnected'); } catch { /* ignore */ }
+              }
+            }
+            existing.clients.clear();
             existing.ws = ws;
             role = 'host';
             hostEntry = existing;
